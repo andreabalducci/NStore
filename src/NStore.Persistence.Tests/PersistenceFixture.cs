@@ -873,8 +873,305 @@ namespace NStore.Persistence.Tests
         }
     }
 
+    public class subscription_recovery_tests : BasePersistenceTest
+    {
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task retry_that_delivers_the_failed_chunk_should_recover(bool continueAfterDelivery)
+        {
+            var chunk = await Store.AppendAsync("a", 1, "payload");
+            var failures = new[] { new InvalidOperationException("first"), new InvalidOperationException("second") };
+            var attempts = new List<long>();
+            var subscription = new LambdaSubscription(item =>
+            {
+                attempts.Add(item.Position);
+                if (attempts.Count <= failures.Length)
+                    throw failures[attempts.Count - 1];
+                return continueAfterDelivery ? Subscription.Continue : Subscription.Stop;
+            });
+            var poller = new PollingClient(Store, 0, subscription, LoggerFactory);
+            foreach (var error in failures)
+            {
+                await poller.Poll();
+                Assert.True(subscription.Failed);
+                Assert.Same(error, subscription.LastError);
+                Assert.Equal(chunk.Position, subscription.FailedPosition);
+                Assert.Equal(0L, poller.Position);
+            }
+
+            await poller.Poll();
+            Assert.Equal(new[] { chunk.Position, chunk.Position, chunk.Position }, attempts);
+            Assert.Equal(chunk.Position, poller.Position);
+            Assert.False(subscription.Failed);
+            Assert.Same(failures[1], subscription.LastError);
+            Assert.Equal(chunk.Position, subscription.FailedPosition);
+        }
+
+        [Fact]
+        public async Task partition_retry_with_consumer_stop_recovers_after_delivery()
+        {
+            await Store.AppendAsync("other", 1, "padding");
+            var stops = new List<long>();
+            var completions = new List<long>();
+            var chunk = await Store.AppendAsync("a", 1, "payload");
+            var error = new InvalidOperationException("First delivery failed");
+            var deliveries = 0;
+            var subscription = new LambdaSubscription(_ =>
+            {
+                if (++deliveries == 1)
+                    throw error;
+                return Subscription.Stop;
+            })
+            {
+                OnComplete = index => { completions.Add(index); return Task.CompletedTask; },
+                OnStop = index => { stops.Add(index); return Task.CompletedTask; }
+            };
+
+            Assert.NotEqual(chunk.Index, chunk.Position);
+            await Store.ReadForwardAsync("a", chunk.Index, subscription);
+            Assert.True(subscription.Failed);
+            await Store.ReadForwardAsync("a", chunk.Index, subscription);
+
+            Assert.Equal(2, deliveries);
+            Assert.Equal(new[] { chunk.Index }, stops);
+            Assert.Empty(completions);
+            Assert.Same(error, subscription.LastError);
+            Assert.Equal(chunk.Index, subscription.FailedPosition);
+            Assert.False(subscription.Failed);
+        }
+
+        [Fact]
+        public async Task cancelled_empty_retry_stays_failed_until_the_empty_read_completes()
+        {
+            var error = new TimeoutException("Previous read failed");
+            var subscription = new LambdaSubscription(_ => throw new InvalidOperationException("Unexpected delivery"));
+            await subscription.OnErrorAsync(42, error);
+
+            await Store.ReadAllAsync(43, subscription, 1, new CancellationToken(true));
+            Assert.True(subscription.Failed);
+            Assert.Same(error, subscription.LastError);
+
+            await Store.ReadAllAsync(43, subscription, 1, CancellationToken.None);
+            Assert.False(subscription.Failed);
+            Assert.Same(error, subscription.LastError);
+            Assert.Equal(42L, subscription.FailedPosition);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task retry_on_missing_partition_recovers_only_after_a_successful_empty_read(bool forward)
+        {
+            var error = new TimeoutException("Previous read failed");
+            var subscription = new LambdaSubscription(_ => throw new InvalidOperationException("Unexpected delivery"));
+            await subscription.OnErrorAsync(42, error);
+
+            Task Read(CancellationToken token) => forward
+                ? Store.ReadForwardAsync("missing", 1, subscription, long.MaxValue, 1, token)
+                : Store.ReadBackwardAsync("missing", 42, subscription, 1, 1, token);
+            await Read(new CancellationToken(true));
+            Assert.True(subscription.Failed);
+            await Read(CancellationToken.None);
+            Assert.False(subscription.Failed);
+            Assert.Same(error, subscription.LastError);
+            Assert.Equal(42L, subscription.FailedPosition);
+        }
+
+        [Fact]
+        public async Task cancellation_during_completion_should_not_clear_the_previous_failure()
+        {
+            var previous = new TimeoutException("Previous read failed");
+            using var cancellation = new CancellationTokenSource();
+            var stopped = false;
+            var subscription = new LambdaSubscription(_ => Subscription.Continue)
+            {
+                OnComplete = _ =>
+                {
+                    cancellation.Cancel();
+                    return Task.FromCanceled(cancellation.Token);
+                },
+                OnStop = _ => { stopped = true; return Task.CompletedTask; }
+            };
+            await subscription.OnErrorAsync(42, previous);
+
+            await Store.ReadAllAsync(43, subscription, 1, cancellation.Token);
+
+            Assert.True(stopped);
+            Assert.Same(previous, subscription.LastError);
+            Assert.Equal(42L, subscription.FailedPosition);
+            Assert.True(subscription.Failed);
+        }
+    }
+
     public class polling_client_tests : BasePersistenceTest
     {
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task empty_poll_should_complete_at_the_last_checkpoint(bool resumeFromCheckpoint)
+        {
+            var first = await Store.AppendAsync("a", 1, "first");
+            var completions = new List<long>();
+            var deliveries = new List<long>();
+            var subscription = new LambdaSubscription(chunk =>
+            {
+                deliveries.Add(chunk.Position);
+                return Subscription.Continue;
+            })
+            {
+                OnComplete = position =>
+                {
+                    completions.Add(position);
+                    return Task.CompletedTask;
+                }
+            };
+            var poller = new PollingClient(Store, resumeFromCheckpoint ? first.Position : 0, subscription, LoggerFactory);
+
+            await poller.Poll(5000);
+            await poller.Poll(5000);
+            Assert.Equal(new[] { first.Position, first.Position }, completions);
+            Assert.Equal(first.Position, poller.Position);
+
+            var next = await Store.AppendAsync("a", 2, "next");
+            await poller.Poll(5000);
+            Assert.Equal(new[] { first.Position, first.Position, next.Position }, completions);
+            Assert.Equal(resumeFromCheckpoint ? new[] { next.Position } : new[] { first.Position, next.Position }, deliveries);
+        }
+
+        [Theory]
+        [InlineData(1)]
+        [InlineData(2)]
+        public async Task global_read_cancelled_after_acknowledgement_stops_at_that_chunk(int limit)
+        {
+            await Store.AppendAsync("a", 1, "before range");
+            var first = await Store.AppendAsync("a", 2, "first in range");
+            await Store.AppendAsync("a", 3, "next in buffer");
+            using var cancellation = new CancellationTokenSource();
+            var deliveries = new List<long>();
+            var stops = new List<long>();
+            var completions = new List<long>();
+            var subscription = new LambdaSubscription(chunk =>
+            {
+                deliveries.Add(chunk.Position);
+                cancellation.Cancel();
+                return Subscription.Continue;
+            })
+            {
+                OnStop = position => { stops.Add(position); return Task.CompletedTask; },
+                OnComplete = position => { completions.Add(position); return Task.CompletedTask; }
+            };
+
+            await Store.ReadAllAsync(first.Position, subscription, limit, cancellation.Token);
+
+            Assert.Equal(first.Position, Assert.Single(deliveries));
+            Assert.Equal(first.Position, Assert.Single(stops));
+            Assert.Empty(completions);
+            Assert.Null(subscription.LastError);
+        }
+
+        [Theory]
+        [InlineData(2, 0)]
+        [InlineData(3, 2)]
+        public async Task cancelled_global_delivery_reports_last_acknowledged_position(long cancelAt, long expectedStop)
+        {
+            await Store.AppendAsync("a", 1, "previous checkpoint");
+            await Store.AppendAsync("a", 2, "second");
+            await Store.AppendAsync("a", 3, "third");
+            using var cancellation = new CancellationTokenSource();
+            var deliveries = new List<long>();
+            var stops = new List<long>();
+            var subscription = new LambdaSubscription(chunk =>
+            {
+                deliveries.Add(chunk.Position);
+                if (chunk.Position != cancelAt)
+                    return Subscription.Continue;
+
+                cancellation.Cancel();
+                return Task.FromCanceled<bool>(cancellation.Token);
+            })
+            {
+                OnStop = position => { stops.Add(position); return Task.CompletedTask; }
+            };
+
+            await Store.ReadAllAsync(2, subscription, 2, cancellation.Token);
+
+            Assert.Equal(cancelAt == 2 ? new[] { 2L } : new[] { 2L, 3L }, deliveries);
+            Assert.Equal(expectedStop, Assert.Single(stops));
+            Assert.Null(subscription.LastError);
+        }
+
+        [Fact]
+        public async Task poller_stopped_at_a_hole_reports_the_saved_checkpoint()
+        {
+            var checkpoint = await Store.AppendAsync("a", 1, "first");
+            await Store.AppendAsync("a", 2, "missing");
+            var next = await Store.AppendAsync("a", 3, "after hole");
+            await Store.DeleteAsync("a", 2, 2);
+            var stops = new List<long>();
+            var deliveries = new List<long>();
+            var subscription = new LambdaSubscription(chunk =>
+            {
+                deliveries.Add(chunk.Position);
+                return Subscription.Continue;
+            })
+            {
+                OnStop = position => { stops.Add(position); return Task.CompletedTask; }
+            };
+            var poller = new PollingClient(Store, checkpoint.Position, subscription, LoggerFactory) { HoleDetectionTimeout = 0 };
+
+            await poller.Poll();
+
+            Assert.NotEmpty(stops);
+            Assert.All(stops, position => Assert.Equal(checkpoint.Position, position));
+            Assert.Equal(next.Position, Assert.Single(deliveries));
+            Assert.Equal(next.Position, poller.Position);
+        }
+
+        [Theory]
+        [InlineData(2, 1, false)]
+        [InlineData(long.MaxValue, 1, false)]
+        [InlineData(1, 0, false)]
+        [InlineData(1, -1, false)]
+        [InlineData(2, 1, true)]
+        [InlineData(1, 0, true)]
+        [InlineData(1, 1, false)]
+        public async Task global_read_signals_the_terminal_event_and_position(long start, int limit, bool cancelled)
+        {
+            await Store.AppendAsync("a", 1, "first");
+            var starts = new List<long>();
+            var deliveries = new List<long>();
+            var completions = new List<long>();
+            var stops = new List<long>();
+            var subscription = new LambdaSubscription(chunk =>
+            {
+                deliveries.Add(chunk.Position);
+                return Subscription.Stop;
+            })
+            {
+                OnStart = position => { starts.Add(position); return Task.CompletedTask; },
+                OnComplete = position => { completions.Add(position); return Task.CompletedTask; },
+                OnStop = position => { stops.Add(position); return Task.CompletedTask; }
+            };
+
+            await Store.ReadAllAsync(start, subscription, limit, new CancellationToken(cancelled));
+
+            Assert.Equal(new[] { start }, starts);
+            Assert.Null(subscription.LastError);
+            bool consumerStopped = !cancelled && start == 1 && limit == 1;
+            Assert.Equal(consumerStopped ? new[] { 1L } : Array.Empty<long>(), deliveries);
+            if (cancelled || consumerStopped)
+            {
+                Assert.Empty(completions);
+                Assert.Equal(new[] { consumerStopped ? 1L : 0L }, stops);
+            }
+            else
+            {
+                Assert.Equal(new[] { 0L }, completions);
+                Assert.Empty(stops);
+            }
+        }
+
         [Theory]
         [InlineData(0, 3)]
         [InlineData(1, 2)]

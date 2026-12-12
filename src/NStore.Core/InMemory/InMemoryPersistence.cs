@@ -497,28 +497,21 @@ namespace NStore.Core.InMemory
         {
             await subscription.OnStartAsync(fromPositionInclusive).ConfigureAwait(false);
 
-            int start = (int)Math.Max(fromPositionInclusive - 1, 0);
+            long start = Math.Max(fromPositionInclusive, 1) - 1;
 
             _lockSlim.EnterReadLock();
             int lastWritten = _lastWrittenPosition;
             _lockSlim.ExitReadLock();
 
-            if (start > lastWritten)
+            IEnumerable<MemoryChunk> list = Array.Empty<MemoryChunk>();
+            if (start <= lastWritten && limit > 0)
             {
-                await subscription.StoppedAsync(fromPositionInclusive).ConfigureAwait(false);
-                return;
+                var toRead = Math.Min(limit, lastWritten - (int)start + 1);
+                list = new ArraySegment<MemoryChunk>(_chunks, (int)start, toRead);
             }
 
-            var toRead = Math.Min(limit, lastWritten - start + 1);
-            if (toRead <= 0)
-            {
-                await subscription.StoppedAsync(fromPositionInclusive).ConfigureAwait(false);
-                return;
-            }
-
-            IEnumerable<MemoryChunk> list = new ArraySegment<MemoryChunk>(_chunks, start, toRead);
-
-            long position = 0;
+            long attemptedPosition = 0;
+            long acknowledgedPosition = 0;
 
             try
             {
@@ -529,34 +522,29 @@ namespace NStore.Core.InMemory
                         continue;
                     }
 
-                    position = chunk.Position;
-
+                    attemptedPosition = chunk.Position;
                     await _networkSimulator.Wait().ConfigureAwait(false);
                     cancellationToken.ThrowIfCancellationRequested();
 
-                    if (!await subscription.OnNextAsync(Clone(chunk)).ConfigureAwait(false))
+                    var shouldContinue = await subscription.OnNextAsync(Clone(chunk)).ConfigureAwait(false);
+                    acknowledgedPosition = attemptedPosition;
+                    if (!shouldContinue)
                     {
-                        await subscription.StoppedAsync(position).ConfigureAwait(false);
+                        await subscription.StoppedAsync(acknowledgedPosition).ConfigureAwait(false);
                         return;
                     }
                 }
 
-                if (position == 0)
-                {
-                    await subscription.StoppedAsync(fromPositionInclusive).ConfigureAwait(false);
-                }
-                else
-                {
-                    await subscription.CompletedAsync(position).ConfigureAwait(false);
-                }
+                cancellationToken.ThrowIfCancellationRequested();
+                await subscription.CompletedAsync(acknowledgedPosition).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                await subscription.StoppedAsync(position).ConfigureAwait(false);
+                await subscription.StoppedAsync(acknowledgedPosition).ConfigureAwait(false);
             }
             catch (Exception e)
             {
-                await subscription.OnErrorAsync(position, e).ConfigureAwait(false);
+                await subscription.OnErrorAsync(attemptedPosition, e).ConfigureAwait(false);
             }
         }
 

@@ -84,6 +84,12 @@ namespace NStore.Persistence.MsSql
             int limit,
             CancellationToken cancellationToken)
         {
+            if (limit <= 0)
+            {
+                await CompleteEmptySubscription(fromPositionInclusive, subscription, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
             bool pushStarted = false;
             try
             {
@@ -112,7 +118,14 @@ namespace NStore.Persistence.MsSql
                 // invoked. Signal the subscriber with a matching start/stop pair to keep the
                 // callback contract consistent.
                 await subscription.OnStartAsync(fromPositionInclusive).ConfigureAwait(false);
-                await subscription.StoppedAsync(fromPositionInclusive).ConfigureAwait(false);
+                await subscription.StoppedAsync(0).ConfigureAwait(false);
+            }
+            catch (SqlException ex) when (!pushStarted)
+            {
+                // The database failed before PushToSubscriber could start the read, so it
+                // could not report the failure through the usual subscription callbacks.
+                await subscription.OnStartAsync(fromPositionInclusive).ConfigureAwait(false);
+                await subscription.OnErrorAsync(0, ex).ConfigureAwait(false);
             }
         }
 
