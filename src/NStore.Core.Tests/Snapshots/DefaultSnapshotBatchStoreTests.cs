@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
@@ -17,7 +18,7 @@ namespace NStore.Core.Tests.Snapshots
         /// </summary>
         private class FakeSnapshotStore : ISnapshotStore
         {
-            private readonly Dictionary<string, SnapshotInfo> _snapshots = new Dictionary<string, SnapshotInfo>();
+            private readonly ConcurrentDictionary<string, SnapshotInfo> _snapshots = new ConcurrentDictionary<string, SnapshotInfo>();
 
             private int _addAsyncCallCount;
             public int AddAsyncCallCount => _addAsyncCallCount;
