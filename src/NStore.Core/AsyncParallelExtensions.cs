@@ -55,7 +55,7 @@ namespace NStore.Core
                         {
                             await body(item, cts.Token).ConfigureAwait(false);
                         }
-                        catch (Exception ex) when (!(ex is OperationCanceledException))
+                        catch (Exception ex)
                         {
                             // Record the first failure and cancel remaining work
                             Interlocked.CompareExchange(ref firstException, ex, null);
@@ -79,6 +79,7 @@ namespace NStore.Core
 
             throttler.Dispose();
 
+            cancellationToken.ThrowIfCancellationRequested();
             ThrowIfFailed(firstException, cancellation);
         }
 

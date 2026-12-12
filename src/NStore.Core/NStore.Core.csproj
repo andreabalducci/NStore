@@ -30,6 +30,12 @@
     </PackageReference>
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="NStore.Domain" />
+    <InternalsVisibleTo Include="NStore.Core.Tests" />
+    <InternalsVisibleTo Include="NStore.Core.NetStandard.Tests" />
+  </ItemGroup>
+
   <ItemGroup Condition="'$(TargetFramework)' == 'netstandard2.0'">
     <PackageReference Include="Microsoft.Bcl.AsyncInterfaces" />
   </ItemGroup>

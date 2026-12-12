@@ -1,5 +1,3 @@
-#if NET6_0_OR_GREATER
-#else
 using System;
 using System.Threading;
 using System.Threading.Tasks;
@@ -70,12 +68,12 @@ namespace NStore.Core.Tests
         }
 
         [Fact]
-        public async Task foreach_async_should_include_cancellation_when_worker_failure_cancels_running_work()
+        public async Task foreach_async_should_preserve_the_failure_that_cancelled_running_work()
         {
             var source = new[] { 1, 2 };
             var firstItemStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-            var error = await Assert.ThrowsAsync<AggregateException>(async () =>
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
                 await AsyncParallelExtensions.ForEachAsync(
                         source,
                         maxDegreeOfParallelism: 2,
@@ -95,9 +93,7 @@ namespace NStore.Core.Tests
                     .ConfigureAwait(false))
                 .ConfigureAwait(false);
 
-            Assert.Contains(error.InnerExceptions, ex => ex is InvalidOperationException invalid && invalid.Message == "boom");
-            Assert.Contains(error.InnerExceptions, ex => ex is OperationCanceledException);
+            Assert.Equal("boom", error.Message);
         }
     }
 }
-#endif

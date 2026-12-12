@@ -20,7 +20,6 @@ public static class PersistenceExtensions
 #if NET6_0_OR_GREATER
         ArgumentNullException.ThrowIfNull(persistence);
         ArgumentNullException.ThrowIfNull(queue);
-        ArgumentNullException.ThrowIfNull(options);
 #else
         if (persistence == null)
         {
@@ -32,38 +31,35 @@ public static class PersistenceExtensions
             throw new ArgumentNullException(nameof(queue));
         }
 
-        if (options == null)
-        {
-            throw new ArgumentNullException(nameof(options));
-        }
 #endif
 
-        if (options.BatchSize <= 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(options), options.BatchSize, "BatchSize must be greater than zero.");
-        }
+        var (batchSize, maxWriters) = ParallelBatchAppendOptions.GetValidatedValues(options);
+        await persistence.AppendBatchCoreAsync(queue, batchSize, maxWriters, cancellationToken).ConfigureAwait(false);
+    }
 
-        if (options.MaxWriters <= 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(options), options.MaxWriters, "MaxWriters must be greater than zero.");
-        }
-
+    internal static async Task AppendBatchCoreAsync(
+        this IEnhancedPersistence persistence,
+        WriteJob[] queue,
+        int batchSize,
+        int maxWriters,
+        CancellationToken cancellationToken)
+    {
         if (queue.Length == 0)
         {
             return;
         }
 
-        var batches = SplitInBatches(queue, options.BatchSize);
+        var batches = SplitInBatches(queue, batchSize);
 #if NET6_0_OR_GREATER
         await Parallel.ForEachAsync(
                 batches,
-                new ParallelOptions { MaxDegreeOfParallelism = options.MaxWriters, CancellationToken = cancellationToken },
+                new ParallelOptions { MaxDegreeOfParallelism = maxWriters, CancellationToken = cancellationToken },
                 async (batch, ct) => await persistence.AppendBatchAsync(batch, ct).ConfigureAwait(false))
             .ConfigureAwait(false);
 #else
         await NStore.Core.AsyncParallelExtensions.ForEachAsync(
                 batches,
-                options.MaxWriters,
+                maxWriters,
                 (batch, ct) => persistence.AppendBatchAsync(batch, ct),
                 cancellationToken)
             .ConfigureAwait(false);

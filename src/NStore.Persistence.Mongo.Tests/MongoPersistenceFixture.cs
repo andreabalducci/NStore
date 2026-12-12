@@ -24,16 +24,10 @@ namespace NStore.Persistence.Tests
     public partial class BasePersistenceTest
     {
         private const string MongoConnectionEnvVar = "NSTORE_MONGODB";
-        private const string PerfEnabledConfigKey = "NStore:Mongo:Performance:Enabled";
-        private static readonly string[] PerfMongoConnectionConfigKeys =
-        {
-            "NStore:Mongo:Performance:ConnectionString"
-        };
-
-        private static readonly string[] MongoConnectionConfigKeys =
-        {
-            "NStore:Mongo:ConnectionString"
-        };
+        protected const string PerformanceConfigPath = "NStore:Mongo:Performance";
+        protected const string PerfEnabledConfigKey = PerformanceConfigPath + ":Enabled";
+        protected const string PerfMongoConnectionConfigKey = PerformanceConfigPath + ":ConnectionString";
+        protected const string MongoConnectionConfigKey = "NStore:Mongo:ConnectionString";
 
         protected static readonly Lazy<IConfigurationRoot> TestConfiguration =
             new Lazy<IConfigurationRoot>(BuildConfiguration);
@@ -138,20 +132,20 @@ namespace NStore.Persistence.Tests
             var config = TestConfiguration.Value;
             if (ReadBooleanSetting(config, PerfEnabledConfigKey, fallback: false))
             {
-                var perfMongo = ReadFirstConfiguredValue(config, PerfMongoConnectionConfigKeys);
+                var perfMongo = config[PerfMongoConnectionConfigKey];
                 if (!string.IsNullOrWhiteSpace(perfMongo))
                 {
                     return perfMongo;
                 }
 
-                var defaultMongo = ReadFirstConfiguredValue(config, MongoConnectionConfigKeys);
+                var defaultMongo = config[MongoConnectionConfigKey];
                 if (!string.IsNullOrWhiteSpace(defaultMongo))
                 {
                     return defaultMongo;
                 }
 
                 throw new TestMisconfiguredException(
-                    $"Mongo connection string not set. Configure appsettings/user-secrets keys: {string.Join(", ", PerfMongoConnectionConfigKeys)} (recommended for perf mode) or {string.Join(", ", MongoConnectionConfigKeys)}.");
+                    $"Mongo connection string not set. Configure appsettings/user-secrets keys: {PerfMongoConnectionConfigKey} (recommended for perf mode) or {MongoConnectionConfigKey}.");
             }
 
             var mongo = Environment.GetEnvironmentVariable(MongoConnectionEnvVar);
@@ -160,28 +154,14 @@ namespace NStore.Persistence.Tests
                 return mongo;
             }
 
-            mongo = ReadFirstConfiguredValue(config, MongoConnectionConfigKeys);
+            mongo = config[MongoConnectionConfigKey];
             if (!string.IsNullOrWhiteSpace(mongo))
             {
                 return mongo;
             }
 
             throw new TestMisconfiguredException(
-                $"Mongo connection string not set. Configure {MongoConnectionEnvVar} or appsettings/user-secrets key: {string.Join(", ", MongoConnectionConfigKeys)}.");
-        }
-
-        private static string ReadFirstConfiguredValue(IConfiguration config, string[] keys)
-        {
-            for (var i = 0; i < keys.Length; i++)
-            {
-                var value = config[keys[i]];
-                if (!string.IsNullOrWhiteSpace(value))
-                {
-                    return value;
-                }
-            }
-
-            return null;
+                $"Mongo connection string not set. Configure {MongoConnectionEnvVar} or appsettings/user-secrets key: {MongoConnectionConfigKey}.");
         }
 
         private static bool IsEnabled(string value)

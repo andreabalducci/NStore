@@ -10,6 +10,10 @@ namespace NStore.Domain
     /// Batch repository for efficient multi-aggregate operations.
     /// Enables loading and saving multiple aggregates in a single batch operation.
     /// </summary>
+    /// <remarks>
+    /// Implementations are stateful, scoped Units of Work and are <strong>not</strong> thread-safe.
+    /// Do not share an instance across threads or invoke overlapping operations on the same instance.
+    /// </remarks>
     public interface IBatchRepository
     {
         /// <summary>
