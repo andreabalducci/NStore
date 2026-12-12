@@ -274,19 +274,27 @@ namespace NStore.Persistence.Sqlite
         public async Task AppendBatchAsync(WriteJob[] queue, CancellationToken cancellationToken)
         {
             ThrowIfDisposed();
-            var chunks = queue.Select(x =>
+            var chunks = new SqlChunk[queue.Length];
+            var serializedPayloads = new byte[queue.Length][];
+            var duplicateResults = new WriteJob.WriteResult[queue.Length];
+            for (var index = 0; index < queue.Length; index++)
             {
-                var chunk = new SqlChunk
+                var x = queue[index];
+                if (x.Index < 0)
+                {
+                    throw new InvalidStreamIndexException(x.PartitionId, x.Index);
+                }
+
+                serializedPayloads[index] = _options.Serializer.Serialize(x.Payload, out string serializerInfo);
+                chunks[index] = new SqlChunk
                 {
                     PartitionId = x.PartitionId,
                     Index = x.Index,
                     OperationId = x.OperationId ?? Guid.NewGuid().ToString(),
-                    Payload = _options.Serializer.Serialize(x.Payload, out string serializerInfo),
+                    Payload = x.Payload,
                     SerializerInfo = serializerInfo
                 };
-
-                return chunk;
-            }).ToArray();
+            }
 
             try
             {
@@ -307,7 +315,7 @@ namespace NStore.Persistence.Sqlite
                                 context.AddParam(command, "@PartitionId", chunk.PartitionId);
                                 context.AddParam(command, "@Index", chunk.Index);
                                 context.AddParam(command, "@OperationId", chunk.OperationId);
-                                context.AddParam(command, "@Payload", chunk.Payload);
+                                context.AddParam(command, "@Payload", serializedPayloads[index]);
                                 context.AddParam(command, "@SerializerInfo", chunk.SerializerInfo);
 
                                 try
@@ -321,16 +329,18 @@ namespace NStore.Persistence.Sqlite
                                     {
                                         if (ex.Message.Contains(".PartitionId") && ex.Message.Contains(".Index"))
                                         {
-                                            queue[index].Failed(WriteJob.WriteResult.DuplicatedIndex);
+                                            duplicateResults[index] = WriteJob.WriteResult.DuplicatedIndex;
                                             continue;
                                         }
 
                                         if (ex.Message.Contains(".PartitionId") && ex.Message.Contains(".OperationId"))
                                         {
-                                            queue[index].Failed(WriteJob.WriteResult.DuplicatedOperation);
+                                            duplicateResults[index] = WriteJob.WriteResult.DuplicatedOperation;
                                             continue;
                                         }
                                     }
+
+                                    throw;
                                 }
                             }
                         }
@@ -347,9 +357,14 @@ namespace NStore.Persistence.Sqlite
             for (var index = 0; index < queue.Length; index++)
             {
                 var writeJob = queue[index];
-                if (writeJob.Result == WriteJob.WriteResult.None)
+                var duplicateResult = duplicateResults[index];
+                if (duplicateResult == WriteJob.WriteResult.None)
                 {
                     writeJob.Succeeded(chunks[index]);
+                }
+                else
+                {
+                    writeJob.Failed(duplicateResult);
                 }
             }
         }
