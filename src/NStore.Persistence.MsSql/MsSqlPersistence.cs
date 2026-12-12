@@ -187,6 +187,7 @@ namespace NStore.Persistence.MsSql
             var requests = partitionRequests.ToList();
             if (!requests.Any())
             {
+                await CompleteEmptySubscription(0, subscription, cancellationToken).ConfigureAwait(false);
                 return;
             }
 
@@ -207,16 +208,16 @@ namespace NStore.Persistence.MsSql
             }
 
             var sql = _options.GetRangeMultiplePartitionWithRangesSelectChunksSql(requests);
+            var startIndex = requests.Min(r => r.FromPartitionIndexInclusive);
 
-            using (var context = await _options.GetContextAsync(cancellationToken).ConfigureAwait(false))
+            using (var context = await OpenSubscriptionContextAsync(_options.GetContextAsync, startIndex, subscription, cancellationToken).ConfigureAwait(false))
             {
+                if (context == null) return;
                 using (var command = context.CreateCommand(sql))
                 {
                     // Add parameters for each partition request
                     AddParameterForPartitionRequest(requests, context, command);
 
-                    // Use the minimum from index as the starting position for subscription
-                    var startIndex = requests.Min(r => r.FromPartitionIndexInclusive);
                     await PushToSubscriber(command, startIndex, subscription, false, cancellationToken)
                         .ConfigureAwait(false);
                 }

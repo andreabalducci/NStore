@@ -1424,6 +1424,27 @@ namespace NStore.Persistence.Tests
 
     public class MultiPartitionRangesRead : BasePersistenceTest
     {
+        private sealed class EmptyLifecycleSubscription : ISubscription
+        {
+            public int Starts { get; private set; }
+            public int Completed { get; private set; }
+            public int Stopped { get; private set; }
+            public int Errors { get; private set; }
+            public long StartPosition { get; private set; }
+
+            public Task OnStartAsync(long position)
+            {
+                Starts++;
+                StartPosition = position;
+                return Task.CompletedTask;
+            }
+
+            public Task<bool> OnNextAsync(IChunk chunk) => Task.FromResult(true);
+            public Task CompletedAsync(long position) { Completed++; return Task.CompletedTask; }
+            public Task StoppedAsync(long position) { Stopped++; return Task.CompletedTask; }
+            public Task OnErrorAsync(long position, Exception error) { Errors++; return Task.CompletedTask; }
+        }
+
         public MultiPartitionRangesRead()
         {
             // Seed test data:
@@ -1493,6 +1514,45 @@ namespace NStore.Persistence.Tests
         }
 
         [Fact]
+        public async Task empty_multipartition_requests_report_one_terminal_lifecycle()
+        {
+            var emptyIds = Array.Empty<string>();
+            var emptyRanges = Array.Empty<PartitionReadRequest>();
+
+            async Task AssertLifecycle(
+                Func<ISubscription, CancellationToken, Task> read,
+                long expectedStart,
+                bool canceled)
+            {
+                var subscription = new EmptyLifecycleSubscription();
+                using var source = new CancellationTokenSource();
+                if (canceled) source.Cancel();
+
+                await read(subscription, source.Token);
+
+                Assert.Equal(1, subscription.Starts);
+                Assert.Equal(expectedStart, subscription.StartPosition);
+                Assert.Equal(canceled ? 0 : 1, subscription.Completed);
+                Assert.Equal(canceled ? 1 : 0, subscription.Stopped);
+                Assert.Equal(0, subscription.Errors);
+            }
+
+            Func<ISubscription, CancellationToken, Task>[] reads =
+            {
+                (subscription, token) => Store.ReadForwardMultiplePartitionsAsync(emptyIds, 1, subscription, long.MaxValue, token),
+                (subscription, token) => Store.ReadForwardMultiplePartitionsWithRangesAsync(emptyRanges, subscription, token),
+                (subscription, token) => Store.ReadManyBackwardAsync(emptyRanges, subscription, token)
+            };
+            var startPositions = new long[] { 1, 0, 0 };
+
+            for (var i = 0; i < reads.Length; i++)
+            {
+                await AssertLifecycle(reads[i], startPositions[i], canceled: false);
+                await AssertLifecycle(reads[i], startPositions[i], canceled: true);
+            }
+        }
+
+        [Fact]
         public async Task read_non_existing_partition_subscription()
         {
             var requests = new[]
@@ -1523,6 +1583,47 @@ namespace NStore.Persistence.Tests
             Assert.Equal(2, recorder.Chunks.Count());
             Assert.All(recorder.Chunks, c => Assert.Equal("mbpra", c.PartitionId));
             AssertPerPartitionOrdering(recorder.Chunks, "mbpra");
+        }
+
+        [Fact]
+        public async Task ranged_read_awaits_first_callback_and_stops_before_another_partition()
+        {
+            // Each partition contributes one eligible chunk, in either delivery order.
+            var requests = new[] { new PartitionReadRequest("mbpra", 1, 1), new PartitionReadRequest("mbprb", 1, 1) };
+            var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var decision = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var delivered = 0;
+            var stopped = 0;
+            var completed = 0;
+            var subscription = new LambdaSubscription(_ =>
+            {
+                Interlocked.Increment(ref delivered);
+                entered.TrySetResult(true);
+                return decision.Task;
+            })
+            {
+                OnStop = _ => { Interlocked.Increment(ref stopped); return Task.CompletedTask; },
+                OnComplete = _ => { Interlocked.Increment(ref completed); return Task.CompletedTask; }
+            };
+
+            var timeout = TimeSpan.FromSeconds(10);
+            var read = Store.ReadForwardMultiplePartitionsWithRangesAsync(requests, subscription, CancellationToken.None);
+            try
+            {
+                await entered.Task.WaitAsync(timeout);
+                Assert.False(read.IsCompleted);
+                Assert.Equal(1, Volatile.Read(ref delivered));
+            }
+            finally
+            {
+                decision.SetResult(false); // Stop after acknowledging the first chunk.
+                await read.WaitAsync(timeout);
+            }
+
+            Assert.Null(subscription.LastError);
+            Assert.Equal(1, stopped);
+            Assert.Equal(0, completed);
+            Assert.Equal(1, Volatile.Read(ref delivered));
         }
 
         [Fact]
