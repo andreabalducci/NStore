@@ -1332,8 +1332,7 @@ Chunk partition {chunk.PartitionId} index {chunk.Index} operationId {chunk.Opera
             {
                 try
                 {
-                    await _chunks
-                        .InsertManyAsync(writeJobs.Select(j => (TChunk)j.Chunk).ToArray(), options, cancellationToken)
+                    await InsertBatchAsync(writeJobs.Select(j => (TChunk)j.Chunk).ToArray(), options, cancellationToken)
                         .ConfigureAwait(false);
 
                     // All succeeded, mark all jobs as committed
@@ -1348,13 +1347,13 @@ Chunk partition {chunk.PartitionId} index {chunk.Index} operationId {chunk.Opera
                 catch (MongoBulkWriteException<TChunk> e)
                 {
                     retry++;
-                    var hasRecoverableError = false;
                     var jobsToRetry = new List<WriteJob>();
-                    var jobsToRemove = new HashSet<WriteJob>();
+                    var failedJobs = new HashSet<WriteJob>();
 
                     foreach (var err in e.WriteErrors)
                     {
                         var failedJob = writeJobs[err.Index];
+                        failedJobs.Add(failedJob);
                         if (err.Category == ServerErrorCategory.DuplicateKey)
                         {
 #if NET8_0_OR_GREATER
@@ -1366,7 +1365,6 @@ Chunk partition {chunk.PartitionId} index {chunk.Index} operationId {chunk.Opera
                             {
                                 // Non-recoverable: duplicated index
                                 failedJob.Failed(WriteJob.WriteResult.DuplicatedIndex);
-                                jobsToRemove.Add(failedJob);
                                 continue;
                             }
 
@@ -1378,7 +1376,6 @@ Chunk partition {chunk.PartitionId} index {chunk.Index} operationId {chunk.Opera
                             {
                                 // Non-recoverable: duplicated operation
                                 failedJob.Failed(WriteJob.WriteResult.DuplicatedOperation);
-                                jobsToRemove.Add(failedJob);
                                 continue;
                             }
 
@@ -1389,45 +1386,59 @@ Chunk partition {chunk.PartitionId} index {chunk.Index} operationId {chunk.Opera
 #endif
                             {
                                 // Recoverable: duplicated position - can retry with new position
-                                failedJob.Failed(WriteJob.WriteResult.DuplicatedPosition);
                                 jobsToRetry.Add(failedJob);
-                                hasRecoverableError = true;
                                 continue;
                             }
                         }
 
                         // Any other error type marks the job as failed (non-recoverable)
                         failedJob.Failed(WriteJob.WriteResult.Failed);
-                        jobsToRemove.Add(failedJob);
+                    }
+
+                    if (e.WriteConcernError != null || e.UnprocessedRequests.Count != 0)
+                    {
+                        if (e.WriteConcernError == null && e.Result?.IsAcknowledged == true)
+                        {
+                            var processedPositions = new HashSet<long>(e.Result.ProcessedRequests
+                                .OfType<InsertOneModel<TChunk>>()
+                                .Select(request => request.Document.Position));
+                            foreach (var job in writeJobs)
+                            {
+                                if (!failedJobs.Contains(job) && processedPositions.Contains(job.Position))
+                                {
+                                    job.Succeeded();
+                                }
+                            }
+                        }
+
+                        // Surface known position conflicts before propagating the unresolved batch outcome.
+                        foreach (var job in jobsToRetry)
+                        {
+                            job.Failed(WriteJob.WriteResult.DuplicatedPosition);
+                        }
+                        throw;
                     }
 
                     // Mark successfully written chunks
                     for (var i = 0; i < writeJobs.Count; i++)
                     {
                         var job = writeJobs[i];
-                        // If the job is not in failed or retry lists, it succeeded
-                        if (!jobsToRemove.Contains(job) && !jobsToRetry.Contains(job))
+                        if (!failedJobs.Contains(job))
                         {
                             job.Succeeded();
-                            jobsToRemove.Add(job);
                         }
                     }
 
-                    // Remove all succeeded and non-recoverable failed jobs from the list
-                    foreach (var job in jobsToRemove)
+                    writeJobs = jobsToRetry;
+                    if (writeJobs.Count > 0 && retry < _options.BatchAppendMaxRetries)
                     {
-                        writeJobs.Remove(job);
-                    }
-
-                    if (hasRecoverableError && jobsToRetry.Count > 0)
-                    {
-                        await PrepareNewLoopData(writeJobs, jobsToRetry, cancellationToken).ConfigureAwait(false);
+                        await PrepareNewLoopData(writeJobs, cancellationToken).ConfigureAwait(false);
                     }
                 }
             }
 
             // Check if we exited due to retry limit
-            if (retry >= _options.BatchAppendMaxRetries)
+            if (writeJobs.Count > 0)
             {
                 // Mark remaining jobs as failed with DuplicatedPosition before throwing
                 foreach (var job in writeJobs)
@@ -1444,7 +1455,12 @@ Chunk partition {chunk.PartitionId} index {chunk.Index} operationId {chunk.Opera
             }
         }
 
-        private async Task PrepareNewLoopData(List<WriteJob> writeJobs, List<WriteJob> jobsToRetry, CancellationToken cancellationToken)
+        internal virtual Task InsertBatchAsync(TChunk[] chunks, InsertManyOptions options, CancellationToken cancellationToken)
+        {
+            return _chunks.InsertManyAsync(chunks, options, cancellationToken);
+        }
+
+        private async Task PrepareNewLoopData(List<WriteJob> jobsToRetry, CancellationToken cancellationToken)
         {
             // Reload sequence and prepare retry for failed chunks only
             _logger.LogWarning($@"Error writing batch - Some positions were already taken.
@@ -1457,29 +1473,13 @@ If you see too many of this kind of errors, consider disabling UseLocalSequence 
             var newLastId = await GetNextId(jobsToRetry.Count, cancellationToken).ConfigureAwait(false);
             var newFirstId = newLastId - jobsToRetry.Count + 1;
 
-            // Create new chunks with new positions for retry jobs
             for (var i = 0; i < jobsToRetry.Count; i++)
             {
                 var job = jobsToRetry[i];
-
-                var newChunk = new TChunk();
-                newChunk.Init(
-                    newFirstId + i,
-                    job.PartitionId,
-                    job.Index,
-                    _mongoPayloadSerializer.Serialize(job.Payload),
-                    job.OperationId
-                );
-
-                // Set new chunk and reset result to None for retry
-                job.SetChunk(newChunk);
-                job.Failed(WriteJob.WriteResult.None);
+                var chunk = (TChunk)job.Chunk;
+                chunk.RewritePosition(newFirstId + i);
+                job.SetChunk(chunk);
             }
-
-            // Remove retry jobs from main list (they were marked as failed)
-            // and rebuild the writeJobs list with only retry jobs
-            writeJobs.Clear();
-            writeJobs.AddRange(jobsToRetry);
         }
 
         private List<WriteJob> CreateWriteJobs(WriteJob[] queue, int insertCount, long firstId)
