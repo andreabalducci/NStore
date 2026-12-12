@@ -9,6 +9,8 @@
                       SetTargetFramework="TargetFramework=netstandard2.0"
                       SkipGetTargetFrameworkProperties="true" />
     <Compile Include="../NStore.Core.Tests/Persistence/PersistenceExtensionsTests.cs" Link="PersistenceExtensionsTests.cs" />
+    <Compile Include="../NStore.Core.Tests/Snapshots/SnapshotBatchCancellationTests.cs" Link="SnapshotBatchCancellationTests.cs" />
+    <PackageReference Include="Microsoft.Bcl.AsyncInterfaces" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
     <PackageReference Include="coverlet.collector" PrivateAssets="all" />
     <PackageReference Include="Moq" />

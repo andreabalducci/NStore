@@ -73,11 +73,11 @@ namespace NStore.Core.Snapshots
         }
 
         /// <summary>
-        /// Stores multiple snapshots without requiring a cancellation token.
+        /// Submits multiple snapshots for best-effort storage without requiring a cancellation token.
         /// </summary>
         /// <param name="batchStore">The snapshot batch store instance.</param>
         /// <param name="snapshots">Dictionary mapping partition IDs to their snapshot information.</param>
-        /// <returns>A task representing the asynchronous operation.</returns>
+        /// <returns>The task returned by the batch store. Buffered stores may complete it as soon as the batch is queued.</returns>
         /// <remarks>
         /// This is a convenience overload that uses <see cref="CancellationToken.None"/>.
         /// Uses best-effort semantics - individual snapshot save failures are silently ignored.
