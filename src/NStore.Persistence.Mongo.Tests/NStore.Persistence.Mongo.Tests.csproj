@@ -5,6 +5,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\NStore.Persistence.Mongo\NStore.Persistence.Mongo.csproj" />
+    <ProjectReference Include="..\NStore.Persistence.Mongo.Tests.Writer\NStore.Persistence.Mongo.Tests.Writer.csproj" />
     <ProjectReference Include="..\NStore.Core\NStore.Core.csproj" />
     <ProjectReference Include="..\NStore.Tpl\NStore.Tpl.csproj" />
   </ItemGroup>
