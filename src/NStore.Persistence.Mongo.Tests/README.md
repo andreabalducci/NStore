@@ -162,6 +162,7 @@ Then run the perf test command.
 - `NStore:Mongo:Performance:WarmupBatches` (int, default `3`)
 - `NStore:Mongo:Performance:ProgressEveryBatches` (int, optional)
 - `NStore:Mongo:Performance:MaxDegradation` (double, optional, informational only; does not fail tests)
+- `NStore:Mongo:Performance:MaxJobsPerExtensionCall` (positive integer, default `1000`) caps each extension-method call. Both `TotalChunks` and `WarmupBatches * effective batch size` must fit before job creation begins. The limit counts jobs; actual memory depends on payload size.
 - `NStore:Mongo:Performance:ParallelBatchSize` (int, optional) parallel extension mode only
 - `NStore:Mongo:Performance:ParallelWriters` (int, optional) parallel extension mode only
 
@@ -178,6 +179,7 @@ Perf run writes:
 
 Notes:
 
+- In extension mode, `append_call_throughput_items_per_sec` measures jobs per second during the single measured `AppendBatchAsync` call. `overall_throughput_items_per_sec` includes job preparation, append, verification and progress reporting. Both exclude warm-up. These rates appear in the suite row and the scenario summary. Channel-mode suite rows leave the append-call field empty.
 - in suite CSV, `writers` is the configured value (`0` for unbounded) and `effective_writers` is the resolved runtime writer count
 - in scenario CSV header, both `writers=unbounded` and `effective_writers=<n>` are written
 
