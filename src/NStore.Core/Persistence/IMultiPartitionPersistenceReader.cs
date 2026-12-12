@@ -112,6 +112,10 @@ namespace NStore.Core.Persistence
         /// refer to the <strong>partition-local index</strong>, NOT the global position in the store.
         /// </para>
         /// <para>
+        /// Each call to <see cref="ISubscription.OnNextAsync"/> must complete before the next chunk
+        /// from any requested partition is delivered.
+        /// </para>
+        /// <para>
         /// <strong>Ordering Guarantees:</strong> Chunks within the SAME partition are ordered by partition index.
         /// NO temporal ordering is guaranteed between different partitions (same as ReadForwardMultiplePartitionsAsync).
         /// </para>

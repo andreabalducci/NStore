@@ -131,7 +131,8 @@ namespace NStore.BaseSqlPersistence
             bool broadcastPosition,
             CancellationToken cancellationToken)
         {
-            long indexOrPosition = 0;
+            long attemptedIndexOrPosition = 0;
+            long acknowledgedIndexOrPosition = 0;
             await subscription.OnStartAsync(start).ConfigureAwait(false);
 
             try
@@ -141,29 +142,31 @@ namespace NStore.BaseSqlPersistence
                     while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                     {
                         var chunk = ReadChunk(reader);
-                        indexOrPosition = broadcastPosition ? chunk.Position : chunk.Index;
+                        attemptedIndexOrPosition = broadcastPosition ? chunk.Position : chunk.Index;
 
-                        if (!await subscription.OnNextAsync(chunk).ConfigureAwait(false))
+                        var shouldContinue = await subscription.OnNextAsync(chunk).ConfigureAwait(false);
+                        acknowledgedIndexOrPosition = attemptedIndexOrPosition;
+                        if (!shouldContinue)
                         {
-                            await subscription.StoppedAsync(chunk.Position).ConfigureAwait(false);
+                            await subscription.StoppedAsync(acknowledgedIndexOrPosition).ConfigureAwait(false);
                             return;
                         }
                     }
                 }
 
-                await subscription.CompletedAsync(indexOrPosition).ConfigureAwait(false);
+                await subscription.CompletedAsync(acknowledgedIndexOrPosition).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                await subscription.StoppedAsync(indexOrPosition).ConfigureAwait(false);
+                await subscription.StoppedAsync(acknowledgedIndexOrPosition).ConfigureAwait(false);
             }
             catch (Exception e)
             {
-                await subscription.OnErrorAsync(indexOrPosition, e).ConfigureAwait(false);
+                await subscription.OnErrorAsync(attemptedIndexOrPosition, e).ConfigureAwait(false);
             }
         }
 
-        private static async Task CompleteEmptySubscription(
+        protected static async Task CompleteEmptySubscription(
             long start,
             ISubscription subscription,
             CancellationToken cancellationToken)
@@ -340,6 +343,23 @@ namespace NStore.BaseSqlPersistence
             await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
 
+        protected static async Task<AbstractSqlContext> OpenSubscriptionContextAsync(
+            Func<CancellationToken, Task<AbstractSqlContext>> openContext,
+            long start,
+            ISubscription subscription,
+            CancellationToken cancellationToken)
+        {
+            try
+            {
+                return await openContext(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                await CompleteEmptySubscription(start, subscription, cancellationToken).ConfigureAwait(false);
+                return null;
+            }
+        }
+
         protected async Task ScanRange(
             string partitionId,
             long lowerIndexInclusive,
@@ -362,7 +382,9 @@ namespace NStore.BaseSqlPersistence
                 limit: limit,
                 descending: descending);
 
-            using var context = await Options.GetContextAsync(cancellationToken).ConfigureAwait(false);
+            using var context = await OpenSubscriptionContextAsync(Options.GetContextAsync, start, subscription, cancellationToken).ConfigureAwait(false);
+            if (context == null) return;
+
             using var command = context.CreateCommand(sql);
             context.AddParam(command, "@PartitionId", partitionId);
 
@@ -414,7 +436,9 @@ namespace NStore.BaseSqlPersistence
                 upperIndexInclusive: upperIndexInclusive,
                 descending: descending);
 
-            using var context = await Options.GetContextAsync(cancellationToken).ConfigureAwait(false);
+            var start = descending ? upperIndexInclusive : lowerIndexInclusive;
+            using var context = await OpenSubscriptionContextAsync(Options.GetContextAsync, start, subscription, cancellationToken).ConfigureAwait(false);
+            if (context == null) return;
             using var command = context.CreateCommand(sql);
             int i = 1;
             foreach (var id in partitionIdsList)
@@ -432,7 +456,7 @@ namespace NStore.BaseSqlPersistence
                 context.AddParam(command, "@upperIndexInclusive", upperIndexInclusive);
             }
 
-            await PushToSubscriber(command, descending ? upperIndexInclusive : lowerIndexInclusive,
+            await PushToSubscriber(command, start,
                     subscription, false, cancellationToken)
                 .ConfigureAwait(false);
         }
@@ -449,13 +473,15 @@ namespace NStore.BaseSqlPersistence
                 throw new ArgumentNullException(nameof(partitionIdsList));
             }
 
-            if (!partitionIdsList.Any())
+            var partitionIds = partitionIdsList.ToList();
+            if (!partitionIds.Any())
             {
+                await CompleteEmptySubscription(fromLowerIndexInclusive, subscription, cancellationToken).ConfigureAwait(false);
                 return;
             }
 
             await ScanRange(
-                    partitionIdsList: partitionIdsList,
+                    partitionIdsList: partitionIds,
                     lowerIndexInclusive: fromLowerIndexInclusive,
                     upperIndexInclusive: toUpperIndexInclusive,
 
@@ -525,13 +551,15 @@ namespace NStore.BaseSqlPersistence
             var requests = partitionRequests.ToList();
             if (!requests.Any())
             {
+                await CompleteEmptySubscription(0, subscription, cancellationToken).ConfigureAwait(false);
                 return;
             }
 
             var sql = Options.GetRangeMultiplePartitionWithRangesSelectChunksSql(requests);
             var startIndex = requests.Min(r => r.FromPartitionIndexInclusive);
 
-            using var context = await Options.GetContextAsync(cancellationToken).ConfigureAwait(false);
+            using var context = await OpenSubscriptionContextAsync(Options.GetContextAsync, startIndex, subscription, cancellationToken).ConfigureAwait(false);
+            if (context == null) return;
             using var command = context.CreateCommand(sql);
 
             for (int i = 0; i < requests.Count; i++)
@@ -612,13 +640,15 @@ namespace NStore.BaseSqlPersistence
             var requests = partitionRequests.ToList();
             if (!requests.Any())
             {
+                await CompleteEmptySubscription(0, subscription, cancellationToken).ConfigureAwait(false);
                 return;
             }
 
             var sql = Options.GetRangeMultiplePartitionWithRangesSelectChunksSqlBackward(requests);
             var startIndex = requests.Max(r => r.ToPartitionIndexInclusive);
 
-            using var context = await Options.GetContextAsync(cancellationToken).ConfigureAwait(false);
+            using var context = await OpenSubscriptionContextAsync(Options.GetContextAsync, startIndex, subscription, cancellationToken).ConfigureAwait(false);
+            if (context == null) return;
             using var command = context.CreateCommand(sql);
 
             for (int i = 0; i < requests.Count; i++)

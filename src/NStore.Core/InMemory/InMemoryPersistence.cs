@@ -72,7 +72,7 @@ namespace NStore.Core.InMemory
 
             if (!_partitions.TryGetValue(partitionId, out var partition))
             {
-                return Task.CompletedTask;
+                return _emptyInMemoryPartition.CompleteEmptyReadAsync(fromLowerIndexInclusive, subscription, cancellationToken);
             }
 
             return partition.ReadForward(
@@ -96,25 +96,19 @@ namespace NStore.Core.InMemory
                 throw new ArgumentNullException(nameof(partitionIdsList));
             }
 
-            if (!partitionIdsList.Any())
+            await ReadMultiplePartitionsAsync(fromLowerIndexInclusive, subscription, false, cancellationToken, async wrapper =>
             {
-                return;
-            }
-
-            // O(m) lookup using dictionary TryGetValue instead of O(n*m) with nested Any()
-            var partitions = new List<InMemoryPartition>();
-            foreach (var partitionId in partitionIdsList)
-            {
-                if (_partitions.TryGetValue(partitionId, out var partition))
+                foreach (var partitionId in partitionIdsList)
                 {
-                    partitions.Add(partition);
-                }
-            }
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!_partitions.TryGetValue(partitionId, out var partition))
+                        continue;
 
-            foreach (var partition in partitions)
-            {
-                await partition.ReadForward(fromLowerIndexInclusive, subscription, toUpperIndexInclusive, Int32.MaxValue, cancellationToken);
-            }
+                    await partition.ReadForward(fromLowerIndexInclusive, wrapper, toUpperIndexInclusive, Int32.MaxValue, cancellationToken).ConfigureAwait(false);
+                    if (wrapper.ShouldStop)
+                        return;
+                }
+            }).ConfigureAwait(false);
         }
 
 #if NET8_0_OR_GREATER
@@ -166,44 +160,26 @@ namespace NStore.Core.InMemory
                 throw new ArgumentNullException(nameof(partitionRequests));
 
             var requestsList = partitionRequests.ToList();
-            if (!requestsList.Any())
-                return;
-
-            // Group requests by partition id and preserve the order of ranges for each partition.
-            var grouped = requestsList.GroupBy(r => r.PartitionId);
-
-            foreach (var group in grouped)
+            var groups = requestsList.GroupBy(r => r.PartitionId).ToList();
+            var start = requestsList.Count == 0 ? 0 : requestsList.Min(r => r.FromPartitionIndexInclusive);
+            await ReadMultiplePartitionsAsync(start, subscription, true, cancellationToken, async wrapper =>
             {
-                cancellationToken.ThrowIfCancellationRequested();
-
-                var partitionId = group.Key;
-                if (!_partitions.TryGetValue(partitionId, out var partition))
-                {
-                    continue; // ignore non existing partitions
-                }
-
-                // Keep track of seen indices for this partition to avoid duplicates across ranges.
-                var seen = new HashSet<long>();
-                var wrapper = new PartitionSubscriptionWrapper(subscription, seen);
-
-                // Sort ranges by starting index to ensure per-partition ordering.
-                var ranges = group.Select(r => (from: r.FromPartitionIndexInclusive, to: r.ToPartitionIndexInclusive))
-                                  .OrderBy(t => t.from)
-                                  .ToList();
-
-                foreach (var (from, to) in ranges)
+                foreach (var group in groups)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
+                    if (!_partitions.TryGetValue(group.Key, out var partition))
+                        continue;
 
-                    await partition.ReadForward(from, wrapper, to, Int32.MaxValue, cancellationToken).ConfigureAwait(false);
-
-                    if (wrapper.ShouldStop)
+                    wrapper.ResetPartition();
+                    foreach (var request in group.OrderBy(r => r.FromPartitionIndexInclusive))
                     {
-                        // upstream indicated to stop (OnNextAsync returned false). Stop processing further ranges/partitions.
-                        return;
+                        cancellationToken.ThrowIfCancellationRequested();
+                        await partition.ReadForward(request.FromPartitionIndexInclusive, wrapper, request.ToPartitionIndexInclusive, Int32.MaxValue, cancellationToken).ConfigureAwait(false);
+                        if (wrapper.ShouldStop)
+                            return;
                     }
                 }
-            }
+            }).ConfigureAwait(false);
         }
 
         public async IAsyncEnumerable<IChunk> ReadForwardMultiplePartitionsWithRangesAsync(
@@ -265,44 +241,26 @@ namespace NStore.Core.InMemory
                 throw new ArgumentNullException(nameof(partitionRequests));
 
             var requestsList = partitionRequests.ToList();
-            if (!requestsList.Any())
-                return;
-
-            // Group requests by partition id and preserve the order of ranges for each partition.
-            var grouped = requestsList.GroupBy(r => r.PartitionId);
-
-            foreach (var group in grouped)
+            var groups = requestsList.GroupBy(r => r.PartitionId).ToList();
+            var start = requestsList.Count == 0 ? 0 : requestsList.Max(r => r.ToPartitionIndexInclusive);
+            await ReadMultiplePartitionsAsync(start, subscription, true, cancellationToken, async wrapper =>
             {
-                cancellationToken.ThrowIfCancellationRequested();
-
-                var partitionId = group.Key;
-                if (!_partitions.TryGetValue(partitionId, out var partition))
-                {
-                    continue; // ignore non existing partitions
-                }
-
-                // Keep track of seen indices for this partition to avoid duplicates across ranges.
-                var seen = new HashSet<long>();
-                var wrapper = new PartitionSubscriptionWrapper(subscription, seen);
-
-                // Sort ranges by upper bound descending for backward reading.
-                var ranges = group.Select(r => (from: r.FromPartitionIndexInclusive, to: r.ToPartitionIndexInclusive))
-                                  .OrderByDescending(t => t.to)
-                                  .ToList();
-
-                foreach (var (from, to) in ranges)
+                foreach (var group in groups)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
+                    if (!_partitions.TryGetValue(group.Key, out var partition))
+                        continue;
 
-                    await partition.ReadBackward(to, wrapper, from, Int32.MaxValue, cancellationToken).ConfigureAwait(false);
-
-                    if (wrapper.ShouldStop)
+                    wrapper.ResetPartition();
+                    foreach (var request in group.OrderByDescending(r => r.ToPartitionIndexInclusive))
                     {
-                        // upstream indicated to stop (OnNextAsync returned false). Stop processing further ranges/partitions.
-                        return;
+                        cancellationToken.ThrowIfCancellationRequested();
+                        await partition.ReadBackward(request.ToPartitionIndexInclusive, wrapper, request.FromPartitionIndexInclusive, Int32.MaxValue, cancellationToken).ConfigureAwait(false);
+                        if (wrapper.ShouldStop)
+                            return;
                     }
                 }
-            }
+            }).ConfigureAwait(false);
         }
 
         public async IAsyncEnumerable<IChunk> ReadManyBackwardAsync(
@@ -385,33 +343,69 @@ namespace NStore.Core.InMemory
             return Task.FromResult<IReadOnlyDictionary<string, IChunk>>(result);
         }
 
+        private static async Task ReadMultiplePartitionsAsync(
+            long start,
+            ISubscription subscription,
+            bool deduplicate,
+            CancellationToken cancellationToken,
+            Func<PartitionSubscriptionWrapper, Task> read)
+        {
+            var wrapper = new PartitionSubscriptionWrapper(subscription, deduplicate);
+            await subscription.OnStartAsync(start).ConfigureAwait(false);
+            try
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                await read(wrapper).ConfigureAwait(false);
+                if (wrapper.ShouldStop)
+                    return;
+
+                cancellationToken.ThrowIfCancellationRequested();
+                await subscription.CompletedAsync(wrapper.Position).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested && !wrapper.ShouldStop)
+            {
+                await subscription.StoppedAsync(wrapper.Position).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!wrapper.ShouldStop)
+            {
+                await subscription.OnErrorAsync(wrapper.Position, ex).ConfigureAwait(false);
+            }
+        }
+
         private class PartitionSubscriptionWrapper : ISubscription
         {
             private readonly ISubscription _inner;
             private readonly HashSet<long> _seen;
 
             public bool ShouldStop { get; private set; }
+            public long Position { get; private set; }
 
-            public PartitionSubscriptionWrapper(ISubscription inner, HashSet<long> seen)
+            public PartitionSubscriptionWrapper(ISubscription inner, bool deduplicate)
             {
                 _inner = inner;
-                _seen = seen;
+                _seen = deduplicate ? new HashSet<long>() : null;
+            }
+
+            public void ResetPartition()
+            {
+                _seen?.Clear();
             }
 
             public Task OnStartAsync(long indexOrPosition)
             {
-                return _inner.OnStartAsync(indexOrPosition);
+                return Task.CompletedTask;
             }
 
             public async Task<bool> OnNextAsync(IChunk chunk)
             {
-                if (!_seen.Add(chunk.Index))
+                if (_seen != null && !_seen.Add(chunk.Index))
                 {
                     // already seen this index for this partition -> skip but keep reading
                     return true;
                 }
 
                 var cont = await _inner.OnNextAsync(chunk).ConfigureAwait(false);
+                Position = chunk.Index;
                 if (!cont)
                 {
                     ShouldStop = true;
@@ -422,16 +416,19 @@ namespace NStore.Core.InMemory
 
             public Task CompletedAsync(long indexOrPosition)
             {
-                return _inner.CompletedAsync(indexOrPosition);
+                return Task.CompletedTask;
             }
 
             public Task StoppedAsync(long indexOrPosition)
             {
-                return _inner.StoppedAsync(indexOrPosition);
+                ShouldStop = true;
+                return _inner.StoppedAsync(Position);
             }
 
             public Task OnErrorAsync(long indexOrPosition, Exception ex)
             {
+                Position = indexOrPosition;
+                ShouldStop = true;
                 return _inner.OnErrorAsync(indexOrPosition, ex);
             }
         }
@@ -452,7 +449,7 @@ namespace NStore.Core.InMemory
 
             if (!_partitions.TryGetValue(partitionId, out var partition))
             {
-                return Task.CompletedTask;
+                return _emptyInMemoryPartition.CompleteEmptyReadAsync(fromUpperIndexInclusive, subscription, cancellationToken);
             }
 
             return partition.ReadBackward(

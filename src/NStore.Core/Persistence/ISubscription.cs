@@ -27,6 +27,10 @@ namespace NStore.Core.Persistence
         /// all required side effects have completed.
         /// </para>
         /// <para>
+        /// Within a single read, the reader must await each OnNextAsync call before delivering
+        /// another chunk, including a chunk from a different partition.
+        /// </para>
+        /// <para>
         /// Delivery can be repeated when the processing outcome is ambiguous, so consumers
         /// should use a stable chunk identity and make side effects idempotent.
         /// </para>

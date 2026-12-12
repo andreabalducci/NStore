@@ -110,6 +110,282 @@ namespace NStore.Core.Tests.InMemory
             _persistence = new InMemoryPersistence();
         }
 
+        private Task ReadPartitions(int mode, LambdaSubscription subscription, CancellationToken token, PartitionReadRequest[] requests)
+        {
+            if (mode == 0)
+                return _persistence.ReadForwardMultiplePartitionsAsync(requests.Select(r => r.PartitionId), 1, subscription, long.MaxValue, token);
+            if (mode == 1)
+                return _persistence.ReadForwardMultiplePartitionsWithRangesAsync(requests, subscription, token);
+            return _persistence.ReadManyBackwardAsync(requests, subscription, token);
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(1)]
+        [InlineData(2)]
+        public async Task empty_final_partition_or_range_should_keep_last_delivered_index(int mode)
+        {
+            await _persistence.AppendAsync("a", 3, "a", "a", CancellationToken.None);
+            await _persistence.AppendAsync("b", 0, "b", "b", CancellationToken.None);
+            long completedPosition = -1;
+            var subscription = new LambdaSubscription(_ => Task.FromResult(true))
+            {
+                OnComplete = position => { completedPosition = position; return Task.CompletedTask; }
+            };
+
+            await ReadPartitions(mode, subscription, CancellationToken.None, new[]
+            {
+                new PartitionReadRequest("a", 3, 3),
+                new PartitionReadRequest("b", 100, 200)
+            });
+
+            Assert.Equal(3L, completedPosition);
+        }
+
+        [Theory]
+        [InlineData(1)]
+        [InlineData(2)]
+        public async Task logical_ranged_read_should_preserve_order_deduplication_and_terminal_index(int mode)
+        {
+            foreach (var partition in new[] { "a", "b" })
+                for (var index = 1; index <= 3; index++)
+                    await _persistence.AppendAsync(partition, index, partition + index, partition + index, CancellationToken.None);
+            var delivered = new System.Collections.Generic.List<string>();
+            var starts = 0;
+            var completions = 0;
+            long startPosition = -1;
+            long completedPosition = -1;
+            var subscription = new LambdaSubscription(chunk =>
+            {
+                delivered.Add(chunk.PartitionId + chunk.Index);
+                return Task.FromResult(true);
+            })
+            {
+                OnStart = position => { starts++; startPosition = position; return Task.CompletedTask; },
+                OnComplete = position => { completions++; completedPosition = position; return Task.CompletedTask; }
+            };
+
+            await ReadPartitions(mode, subscription, CancellationToken.None, new[]
+            {
+                new PartitionReadRequest("a", 2, 3),
+                new PartitionReadRequest("a", 1, 2),
+                new PartitionReadRequest("b", 0, 4),
+                new PartitionReadRequest("b", 2, 2)
+            });
+
+            Assert.Equal(mode == 1
+                ? new[] { "a1", "a2", "a3", "b1", "b2", "b3" }
+                : new[] { "a3", "a2", "a1", "b3", "b2", "b1" }, delivered);
+            Assert.Equal(1, starts);
+            Assert.Equal(1, completions);
+            Assert.Equal(mode == 1 ? 0L : 4L, startPosition);
+            Assert.Equal(mode == 1 ? 3L : 1L, completedPosition);
+        }
+
+        [Theory]
+        [InlineData(0, false)]
+        [InlineData(1, false)]
+        [InlineData(2, false)]
+        [InlineData(0, true)]
+        [InlineData(1, true)]
+        [InlineData(2, true)]
+        public async Task logical_read_should_preserve_failure_until_all_partitions_succeed(int mode, bool cancel)
+        {
+            await _persistence.AppendAsync("a", 3, "a", "a", CancellationToken.None);
+            await _persistence.AppendAsync("b", 7, "b", "b", CancellationToken.None);
+            await _persistence.AppendAsync("c", 9, "c", "c", CancellationToken.None);
+            var requests = new[]
+            {
+                new PartitionReadRequest("a", 3, 3),
+                new PartitionReadRequest("b", 7, 7),
+                new PartitionReadRequest("c", 9, 9)
+            };
+            using var cancellation = new CancellationTokenSource();
+            var previousError = new TimeoutException("Previous failure");
+            var processorError = new InvalidOperationException("Later partition failure");
+            var starts = 0;
+            var completions = 0;
+            var stops = 0;
+            var errors = 0;
+            var processed = 0;
+            var fail = true;
+            long terminalPosition = -1;
+            LambdaSubscription subscription = null;
+            subscription = new LambdaSubscription(chunk =>
+            {
+                processed++;
+                if (fail)
+                {
+                    Assert.True(subscription.Failed);
+                    if (chunk.PartitionId == "b")
+                    {
+                        if (cancel)
+                            cancellation.Cancel();
+                        else
+                            throw processorError;
+                    }
+                }
+                return Task.FromResult(true);
+            })
+            {
+                OnStart = _ => { starts++; return Task.CompletedTask; },
+                OnComplete = position => { completions++; terminalPosition = position; return Task.CompletedTask; },
+                OnStop = position => { stops++; terminalPosition = position; return Task.CompletedTask; },
+                OnError = (position, _) => { errors++; terminalPosition = position; return Task.CompletedTask; }
+            };
+            await subscription.OnErrorAsync(42, previousError);
+            errors = 0;
+
+            await ReadPartitions(mode, subscription, cancellation.Token, requests);
+
+            Assert.Equal(1, starts);
+            Assert.Equal(0, completions);
+            Assert.Equal(cancel ? 1 : 0, stops);
+            Assert.Equal(cancel ? 0 : 1, errors);
+            Assert.Equal(2, processed);
+            Assert.Equal(7L, terminalPosition);
+            Assert.True(subscription.Failed);
+            Assert.Same(cancel ? previousError : processorError, subscription.LastError);
+            var failedPosition = cancel ? 42L : 7L;
+            Assert.Equal(failedPosition, subscription.FailedPosition);
+
+            fail = false;
+            processed = 0;
+            await ReadPartitions(mode, subscription, CancellationToken.None, requests);
+
+            Assert.Equal(2, starts);
+            Assert.Equal(1, completions);
+            Assert.Equal(3, processed);
+            Assert.Equal(9L, terminalPosition);
+            Assert.False(subscription.Failed);
+            Assert.Same(cancel ? previousError : processorError, subscription.LastError);
+            Assert.Equal(failedPosition, subscription.FailedPosition);
+        }
+
+        [Theory]
+        [InlineData(0, false)]
+        [InlineData(1, false)]
+        [InlineData(2, false)]
+        [InlineData(0, true)]
+        [InlineData(1, true)]
+        [InlineData(2, true)]
+        public async Task empty_logical_read_should_complete_once_and_recover(int mode, bool missing)
+        {
+            var starts = 0;
+            var completions = 0;
+            long completedPosition = -1;
+            var subscription = new LambdaSubscription(_ => throw new InvalidOperationException("No chunks expected"))
+            {
+                OnStart = _ => { starts++; return Task.CompletedTask; },
+                OnComplete = position => { completions++; completedPosition = position; return Task.CompletedTask; }
+            };
+            var error = new TimeoutException("Previous failure");
+            await subscription.OnErrorAsync(42, error);
+            var requests = missing
+                ? new[] { new PartitionReadRequest("missing", 4, 8) }
+                : Array.Empty<PartitionReadRequest>();
+
+            await ReadPartitions(mode, subscription, CancellationToken.None, requests);
+
+            Assert.Equal(1, starts);
+            Assert.Equal(1, completions);
+            Assert.Equal(0L, completedPosition);
+            Assert.False(subscription.Failed);
+            Assert.Same(error, subscription.LastError);
+            Assert.Equal(42L, subscription.FailedPosition);
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(1)]
+        [InlineData(2)]
+        public async Task voluntary_stop_should_emit_one_logical_lifecycle(int mode)
+        {
+            await _persistence.AppendAsync("a", 3, "a", "a", CancellationToken.None);
+            await _persistence.AppendAsync("b", 7, "b", "b", CancellationToken.None);
+            var starts = 0;
+            var completions = 0;
+            var stops = 0;
+            var processed = 0;
+            long stopPosition = -1;
+            var subscription = new LambdaSubscription(chunk =>
+            {
+                processed++;
+                return Task.FromResult(chunk.PartitionId != "b");
+            })
+            {
+                OnStart = _ => { starts++; return Task.CompletedTask; },
+                OnComplete = _ => { completions++; return Task.CompletedTask; },
+                OnStop = position => { stops++; stopPosition = position; return Task.CompletedTask; }
+            };
+            await subscription.OnErrorAsync(42, new TimeoutException());
+
+            await ReadPartitions(mode, subscription, CancellationToken.None, new[]
+            {
+                new PartitionReadRequest("a", 3, 3),
+                new PartitionReadRequest("b", 7, 7),
+                new PartitionReadRequest("a", 3, 3)
+            });
+
+            Assert.Equal(1, starts);
+            Assert.Equal(0, completions);
+            Assert.Equal(1, stops);
+            Assert.Equal(2, processed);
+            Assert.Equal(7L, stopPosition);
+            Assert.False(subscription.Failed);
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(1)]
+        [InlineData(2)]
+        public async Task multiple_partition_read_should_stop_on_processor_failure_and_recover_on_retry(int readMode)
+        {
+            await _persistence.AppendAsync("partition-a", 1, "a1", "op1", CancellationToken.None);
+            await _persistence.AppendAsync("partition-a", 2, "a2", "op2", CancellationToken.None);
+            await _persistence.AppendAsync("partition-b", 1, "b1", "op3", CancellationToken.None);
+            var error = new InvalidOperationException("Processor failed");
+            var fail = true;
+            var processed = 0;
+            var subscription = new LambdaSubscription(chunk =>
+            {
+                processed++;
+                return fail && processed == 1 ? Task.FromException<bool>(error) : Task.FromResult(true);
+            });
+            var requests = new[]
+            {
+                new PartitionReadRequest("partition-a", 1, 1),
+                new PartitionReadRequest("partition-a", 2, 2),
+                new PartitionReadRequest("partition-b", 1, 1)
+            };
+            Task Read()
+            {
+                if (readMode == 0)
+                    return _persistence.ReadForwardMultiplePartitionsAsync(
+                        new[] { "partition-a", "partition-b" }, 1, subscription, long.MaxValue, CancellationToken.None);
+                if (readMode == 1)
+                    return _persistence.ReadForwardMultiplePartitionsWithRangesAsync(requests, subscription, CancellationToken.None);
+                return _persistence.ReadManyBackwardAsync(requests, subscription, CancellationToken.None);
+            }
+
+            await Read();
+
+            Assert.Equal(1, processed);
+            Assert.True(subscription.Failed);
+            Assert.Same(error, subscription.LastError);
+            var failedIndex = readMode == 2 ? 2L : 1L;
+            Assert.Equal(failedIndex, subscription.FailedPosition);
+
+            fail = false;
+            processed = 0;
+            await Read();
+
+            Assert.Equal(3, processed);
+            Assert.False(subscription.Failed);
+            Assert.Same(error, subscription.LastError);
+            Assert.Equal(failedIndex, subscription.FailedPosition);
+        }
+
         [Fact]
         public async Task read_multiple_partitions_should_return_only_existing_partitions()
         {
