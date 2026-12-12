@@ -106,7 +106,7 @@ namespace NStore.Core.Persistence
         /// <param name="partitionId"></param>
         /// <param name="operationId"></param>
         /// <param name="cancellationToken"></param>
-        /// <returns></returns>
+        /// <returns>The matching chunk, or <c>null</c> if the operation ID is null or no chunk matches.</returns>
         Task<IChunk> ReadByOperationIdAsync(
             string partitionId,
             string operationId,

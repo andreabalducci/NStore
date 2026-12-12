@@ -2482,6 +2482,18 @@ namespace NStore.Persistence.Tests
             Assert.Equal(asyncChunk.Index, syncChunk.Index);
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task read_by_operation_id_returns_null_for_null_id(bool useAsync)
+        {
+            var chunk = useAsync
+                ? await Store.ReadByOperationIdAsync("Stream_1", null, CancellationToken.None).ConfigureAwait(false)
+                : Store.ReadByOperationId("Stream_1", null);
+
+            Assert.Null(chunk);
+        }
+
         [Fact]
         public async Task sync_and_async_read_by_operation_id_return_same_result()
         {

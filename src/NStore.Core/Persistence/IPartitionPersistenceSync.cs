@@ -27,6 +27,8 @@ namespace NStore.Core.Persistence
             long fromUpperIndexInclusive
         );
 
+        /// <summary>Reads a chunk by operation ID in a single partition.</summary>
+        /// <returns>The matching chunk, or <c>null</c> if the operation ID is null or no chunk matches.</returns>
         IChunk ReadByOperationId(
             string partitionId,
             string operationId

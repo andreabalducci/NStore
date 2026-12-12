@@ -42,14 +42,19 @@ namespace NStore.Core.InMemory
                 return;
             }
 
+            MemoryChunk[] result;
             _lockSlim.EnterReadLock();
-
-            var result = Chunks
-                .Where(x => x.Index >= fromLowerIndexInclusive && x.Index <= toUpperIndexInclusive)
-                .Take(limit)
-                .ToArray();
-
-            _lockSlim.ExitReadLock();
+            try
+            {
+                result = Chunks
+                    .Where(x => x.Index >= fromLowerIndexInclusive && x.Index <= toUpperIndexInclusive)
+                    .Take(limit)
+                    .ToArray();
+            }
+            finally
+            {
+                _lockSlim.ExitReadLock();
+            }
             await PushToSubscriber(fromLowerIndexInclusive, subscription, result, cancellationToken).ConfigureAwait(false);
         }
         
@@ -66,28 +71,38 @@ namespace NStore.Core.InMemory
                 return PushToSubscriber(fromUpperIndexInclusive, subscription, Array.Empty<MemoryChunk>(), cancellationToken);
             }
 
+            MemoryChunk[] result;
             _lockSlim.EnterReadLock();
-
-            var result = Chunks.Reverse()
-                .Where(x => x.Index <= fromUpperIndexInclusive && x.Index >= toLowerIndexInclusive)
-                .Take(limit)
-                .ToArray();
-
-            _lockSlim.ExitReadLock();
+            try
+            {
+                result = Chunks.Reverse()
+                    .Where(x => x.Index <= fromUpperIndexInclusive && x.Index >= toLowerIndexInclusive)
+                    .Take(limit)
+                    .ToArray();
+            }
+            finally
+            {
+                _lockSlim.ExitReadLock();
+            }
 
             return PushToSubscriber(fromUpperIndexInclusive, subscription, result, cancellationToken);
         }
 
         public Task<IChunk> Peek(long maxValue, CancellationToken cancellationToken)
         {
+            MemoryChunk chunk;
             _lockSlim.EnterReadLock();
-
-            var chunk = Chunks.Reverse()
-                .Where(x => x.Index <= maxValue)
-                .Take(1)
-                .SingleOrDefault();
-
-            _lockSlim.ExitReadLock();
+            try
+            {
+                chunk = Chunks.Reverse()
+                    .Where(x => x.Index <= maxValue)
+                    .Take(1)
+                    .SingleOrDefault();
+            }
+            finally
+            {
+                _lockSlim.ExitReadLock();
+            }
 
             return Task.FromResult((IChunk)Clone(chunk));
         }
@@ -261,9 +276,16 @@ namespace NStore.Core.InMemory
 
         public Task<IChunk> GetByOperationId(string operationId)
         {
+            MemoryChunk chunk;
             _lockSlim.EnterReadLock();
-            _operations.TryGetValue(operationId, out MemoryChunk chunk);
-            _lockSlim.ExitReadLock();
+            try
+            {
+                _operations.TryGetValue(operationId, out chunk);
+            }
+            finally
+            {
+                _lockSlim.ExitReadLock();
+            }
 
             return Task.FromResult((IChunk)Clone(chunk));
         }

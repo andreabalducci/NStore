@@ -102,6 +102,11 @@ namespace NStore.BaseSqlPersistence
             CancellationToken cancellationToken
         )
         {
+            if (operationId == null)
+            {
+                return null;
+            }
+
             using var context = await Options.GetContextAsync(cancellationToken).ConfigureAwait(false);
             using var command = context.CreateCommand(Options.GetSelectChunkByStreamAndOperation());
             context.AddParam(command, "@PartitionId", partitionId);
@@ -843,6 +848,11 @@ namespace NStore.BaseSqlPersistence
             string partitionId,
             string operationId)
         {
+            if (operationId == null)
+            {
+                return null;
+            }
+
             using var context = Options.GetContext();
             using var command = context.CreateCommand(Options.GetSelectChunkByStreamAndOperation());
             context.AddParam(command, "@PartitionId", partitionId);
