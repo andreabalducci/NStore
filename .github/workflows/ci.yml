@@ -2,6 +2,14 @@ name: NStore CI
 
 on:
   push:
+    branches:
+      - develop
+      - master
+      - 'hotfix/**'
+      - 'release/**'
+    tags:
+      - '**'
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -13,6 +21,14 @@ jobs:
   build:
     timeout-minutes: 20
     runs-on: ${{ matrix.os }}
+    env:
+      PUBLISH_NUGET: >-
+        ${{ github.event_name != 'pull_request' &&
+            (github.ref == 'refs/heads/develop' ||
+             github.ref == 'refs/heads/master' ||
+             startsWith(github.ref, 'refs/heads/hotfix/') ||
+             startsWith(github.ref, 'refs/heads/release/') ||
+             startsWith(github.ref, 'refs/tags/')) }}
     strategy:
       matrix:
         dotnet: [ '10.x' ] #, '2.2.301', '3.0.100-preview9-014004' ]
@@ -38,8 +54,20 @@ jobs:
       with:
         dotnet-version: 10.x
          
-    - name: Start SQL Server (MSSQL) Docker container
-      run: docker run -e 'ACCEPT_EULA=Y' -e 'SA_PASSWORD=sqlPw3$secure' -e 'MSSQL_PID=Developer' -p 1433:1433 --name msssql -d mcr.microsoft.com/mssql/server:2017-latest-ubuntu
+    - name: Start Azure SQL Database (MSSQL) Docker container
+      run: |
+        docker run -e 'ACCEPT_EULA=Y' -e 'MSSQL_SA_PASSWORD=sqlPw3$secure' -p 1433:1433 --name msssql -d mcr.microsoft.com/mssql/azure-sql-db-server:latest
+        for i in $(seq 1 30); do
+          if docker exec msssql /opt/mssql/bin/container-healthcheck.sh >/dev/null 2>&1; then
+            exit 0
+          fi
+          if [ "$i" -lt 30 ]; then
+            sleep 2
+          fi
+        done
+        echo "::error::Azure SQL failed its readiness check after 30 attempts."
+        docker logs msssql
+        exit 1
       
     - name: Start MongoDB Docker container
       run: docker run -d -p 27017:27017 mongo
@@ -47,16 +75,25 @@ jobs:
     - name: Dump SQL Server container logs
       run: docker logs msssql
       
+    - name: Log in to NuGet.org
+      if: ${{ env.PUBLISH_NUGET == 'true' }}
+      id: nuget_login
+      uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+      with:
+        user: ${{ secrets.NUGET_USER }}
+
     - name: Run build script (newbuild.ps1)
       shell: pwsh
       env:
         NSTORE_MONGODB: mongodb://localhost/nstore
-        NSTORE_MSSQL: Server=localhost;user id=sa;password=sqlPw3$secure
-        NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        NSTORE_MSSQL: Server=localhost,1433;user id=sa;password=sqlPw3$secure;Encrypt=False;TrustServerCertificate=True;
+        NUGET_API_KEY: ${{ steps.nuget_login.outputs.NUGET_API_KEY }}
       run: |
-        ./newbuild.ps1 -nugetPublish $true -nugetApiKey $env:NUGET_API_KEY
+        $publishNuGet = $env:PUBLISH_NUGET -eq 'true'
+        ./newbuild.ps1 -nugetPublish $publishNuGet -nugetApiKey $env:NUGET_API_KEY
 
     - name: Generate artifact attestation (attest-build-provenance)
+      if: ${{ env.PUBLISH_NUGET == 'true' }}
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}  # Needed to get PR information, if any
       uses: actions/attest-build-provenance@v1
