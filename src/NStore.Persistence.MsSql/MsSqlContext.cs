@@ -1,6 +1,6 @@
 using NStore.BaseSqlPersistence;
 using System.Data.Common;
-using System.Data.SqlClient;
+using Microsoft.Data.SqlClient;
 using System.Data.SqlTypes;
 using System.Threading;
 using System.Threading.Tasks;
