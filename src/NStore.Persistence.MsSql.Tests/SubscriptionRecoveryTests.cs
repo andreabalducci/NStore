@@ -14,7 +14,7 @@ public class SubscriptionRecoveryTests : BasePersistenceTest
     {
         var options = CreateOptions();
         var originalConnection = options.ConnectionString;
-        var unavailable = new System.Data.SqlClient.SqlConnectionStringBuilder(originalConnection)
+        var unavailable = new Microsoft.Data.SqlClient.SqlConnectionStringBuilder(originalConnection)
         {
             InitialCatalog = "nstore_missing_" + System.Guid.NewGuid().ToString("N")
         };
@@ -48,7 +48,7 @@ public class SubscriptionRecoveryTests : BasePersistenceTest
         Assert.Equal(chunk.Position, poller.Position);
         Assert.Null(escaped);
         Assert.True(failed);
-        Assert.IsType<System.Data.SqlClient.SqlException>(reported);
+        Assert.IsType<Microsoft.Data.SqlClient.SqlException>(reported);
         Assert.Equal(0, subscription.FailedPosition);
         Assert.Equal(new long[] { 1 }, startsOnFailure);
         Assert.Equal(1, errorsOnFailure);
@@ -71,7 +71,7 @@ public class SubscriptionRecoveryTests : BasePersistenceTest
         await sql.DestroyAllAsync(CancellationToken.None);
         await poller.Poll();
         Assert.True(subscription.Failed);
-        var error = Assert.IsType<System.Data.SqlClient.SqlException>(subscription.LastError);
+        var error = Assert.IsType<Microsoft.Data.SqlClient.SqlException>(subscription.LastError);
         Assert.Equal(208, error.Number); // SQL Server: invalid object name (the fixture's table).
         Assert.Empty(delivered);
 
