@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Moq;
 using NStore.Core.InMemory;
 using NStore.Core.Logging;
 using NStore.Core.Persistence;
@@ -57,8 +58,11 @@ namespace NStore.Core.Tests.Persistence
             var poller = CreatePoller(persistence, 0, subscription);
 
             await poller.Poll().ConfigureAwait(false);
+            Assert.True(subscription.Failed);
             await poller.Poll().ConfigureAwait(false);
 
+            Assert.False(subscription.Failed);
+            Assert.IsType<TransientConsumerException>(subscription.LastError);
             Assert.Equal(new long[] { 1, 1, 2, 3 }, deliveries);
             Assert.Equal(3, poller.Position);
         }
@@ -176,6 +180,36 @@ namespace NStore.Core.Tests.Persistence
 
             Assert.Equal(new long[] { 1, 2, 3 }, deliveries);
             Assert.Equal(3, poller.Position);
+        }
+
+        [Theory]
+        [InlineData(41, 40)]
+        [InlineData(44, 43)]
+        public async Task poll_should_log_missing_positions_and_deliver_the_next_chunk(int nextPosition, long lastMissing)
+        {
+            using var persistence = await CreatePersistenceAsync(nextPosition);
+            await persistence.DeleteAsync("projection-source", 40, lastMissing, CancellationToken.None);
+            var logger = new Mock<INStoreLogger>();
+            var factory = Mock.Of<INStoreLoggerFactory>(f => f.CreateLogger(It.IsAny<string>()) == logger.Object);
+            var deliveries = new List<long>();
+            var subscription = new LambdaSubscription(chunk =>
+            {
+                deliveries.Add(chunk.Position);
+                return Subscription.Continue;
+            });
+            var poller = new PollingClient(persistence, 39, subscription, factory) { HoleDetectionTimeout = 0 };
+
+            await poller.Poll();
+
+            for (int retry = 1; retry <= 5; retry++)
+            {
+                logger.Verify(l => l.LogDebug("Hole detected from {FirstMissingPosition} through {LastMissingPosition} - {Retries}",
+                    40L, lastMissing, retry), Times.Once);
+            }
+            logger.Verify(l => l.LogWarning("Skipping hole from {FirstMissingPosition} through {LastMissingPosition}",
+                40L, lastMissing), Times.Once);
+            Assert.Equal((long)nextPosition, Assert.Single(deliveries));
+            Assert.Equal((long)nextPosition, poller.Position);
         }
 
         private static PollingClient CreatePoller(

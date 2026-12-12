@@ -70,17 +70,25 @@ namespace NStore.Persistence.Sqlite
             CancellationToken cancellationToken)
         {
             ThrowIfDisposed();
+            if (limit <= 0)
+            {
+                await CompleteEmptySubscription(fromPositionInclusive, subscription, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
             var top = Math.Min(limit, 200);
             var sql = _options.GetReadAllChunksSql(top);
 
             await subscription.OnStartAsync(fromPositionInclusive).ConfigureAwait(false);
-            var lastPosition = fromPositionInclusive;
+            long attemptedPosition = 0;
+            long acknowledgedPosition = 0;
             int readcount = 0;
 
             try
             {
-                while (true)
+                while (readcount < limit)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     IList<IChunk> buffer = null;
 
                     using (var context = await _options.GetContextAsync(cancellationToken).ConfigureAwait(false))
@@ -94,38 +102,42 @@ namespace NStore.Persistence.Sqlite
 
                     if (buffer.Count == 0)
                     {
-                        await subscription.CompletedAsync(lastPosition).ConfigureAwait(false);
-                        return;
+                        break;
                     }
 
                     foreach (var chunk in buffer)
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         readcount++;
 
-                        lastPosition = chunk.Position;
-                        if (!await subscription.OnNextAsync(chunk).ConfigureAwait(false))
+                        attemptedPosition = chunk.Position;
+                        var shouldContinue = await subscription.OnNextAsync(chunk).ConfigureAwait(false);
+                        acknowledgedPosition = attemptedPosition;
+                        if (!shouldContinue)
                         {
-                            await subscription.StoppedAsync(chunk.Position).ConfigureAwait(false);
+                            await subscription.StoppedAsync(acknowledgedPosition).ConfigureAwait(false);
                             return;
                         }
 
                         if (readcount == limit)
                         {
-                            await subscription.CompletedAsync(lastPosition).ConfigureAwait(false);
-                            return;
+                            break;
                         }
                     }
 
-                    fromPositionInclusive = lastPosition + 1;
+                    fromPositionInclusive = acknowledgedPosition + 1;
                 }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                await subscription.CompletedAsync(acknowledgedPosition).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                await subscription.StoppedAsync(lastPosition).ConfigureAwait(false);
+                await subscription.StoppedAsync(acknowledgedPosition).ConfigureAwait(false);
             }
             catch (Exception e)
             {
-                await subscription.OnErrorAsync(lastPosition, e).ConfigureAwait(false);
+                await subscription.OnErrorAsync(attemptedPosition, e).ConfigureAwait(false);
             }
         }
 

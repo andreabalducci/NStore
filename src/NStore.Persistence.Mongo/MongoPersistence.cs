@@ -1,4 +1,6 @@
 ﻿using MongoDB.Bson;
+using MongoDB.Bson.IO;
+using MongoDB.Bson.Serialization;
 using MongoDB.Driver;
 using NStore.Core.Logging;
 using NStore.Core.Persistence;
@@ -653,43 +655,101 @@ namespace NStore.Persistence.Mongo
             FindOptions<TChunk> options,
             FilterDefinition<TChunk> filter,
             bool broadcastPosition,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            bool globalRead = false)
         {
-            long positionOrIndex = 0;
+            long attemptedPositionOrIndex = 0;
+            long acknowledgedPositionOrIndex = 0;
+            long delivered = 0;
             await subscription.OnStartAsync(start).ConfigureAwait(false);
 
             try
             {
-                using (var cursor = await _chunks.FindAsync(filter, options, cancellationToken).ConfigureAwait(false))
+                // The driver decodes a whole batch during FindAsync or MoveNextAsync. If one
+                // payload cannot be decoded, even valid chunks in that batch are not exposed.
+                // Keep healthy reads typed; retry only a driver decode, never a consumer error.
+                bool fetchingBatch = true;
+                try
                 {
+                    using var cursor = await _chunks.FindAsync(filter, options, cancellationToken).ConfigureAwait(false);
                     while (await cursor.MoveNextAsync(cancellationToken).ConfigureAwait(false))
                     {
-                        foreach (var b in cursor.Current)
+                        fetchingBatch = false;
+                        foreach (var chunk in cursor.Current)
                         {
-                            positionOrIndex = broadcastPosition ? b.Position : b.Index;
-                            _mongoPayloadSerializer.ApplyDeserialization(b);
-                            if (!await subscription.OnNextAsync(b).ConfigureAwait(false))
+                            cancellationToken.ThrowIfCancellationRequested();
+                            attemptedPositionOrIndex = broadcastPosition ? chunk.Position : chunk.Index;
+                            _mongoPayloadSerializer.ApplyDeserialization(chunk);
+                            var shouldContinue = await subscription.OnNextAsync(chunk).ConfigureAwait(false);
+                            acknowledgedPositionOrIndex = attemptedPositionOrIndex;
+                            if (!shouldContinue)
                             {
-                                await subscription.StoppedAsync(positionOrIndex).ConfigureAwait(false);
+                                await subscription.StoppedAsync(acknowledgedPositionOrIndex).ConfigureAwait(false);
                                 return;
                             }
+                            delivered++;
                         }
+                        fetchingBatch = true;
                     }
                 }
+                catch (Exception ex) when (globalRead && fetchingBatch &&
+                    (ex is FormatException || ex is BsonSerializationException))
+                {
+                    if (!await RecoverGlobalReadBatchAsync().ConfigureAwait(false))
+                        return;
+                }
 
-                await subscription.CompletedAsync(positionOrIndex).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                await subscription.CompletedAsync(acknowledgedPositionOrIndex).ConfigureAwait(false);
             }
             catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested)
             {
                 _logger.LogDebug("PushToSubscriber cancelled at {PositionOrIndex}: {Message}",
-                    positionOrIndex,
+                    attemptedPositionOrIndex,
                     ex.Message);
-                await subscription.StoppedAsync(positionOrIndex).ConfigureAwait(false);
+                await subscription.StoppedAsync(acknowledgedPositionOrIndex).ConfigureAwait(false);
             }
             catch (Exception e)
             {
-                _logger.LogError($"Error During PushToSubscriber: {e.Message}.\n{e.StackTrace}");
-                await subscription.OnErrorAsync(positionOrIndex, e).ConfigureAwait(false);
+                _logger.LogError("Error during PushToSubscriber at {PositionOrIndex}: {Error}", attemptedPositionOrIndex, e);
+                await subscription.OnErrorAsync(attemptedPositionOrIndex, e).ConfigureAwait(false);
+            }
+
+            async Task<bool> RecoverGlobalReadBatchAsync()
+            {
+                // The failed batch delivered nothing. Resume after the last successful
+                // delivery (or at the original start) so earlier chunks are not replayed.
+                // Read _id first so OnErrorAsync gets the offending position if decoding fails.
+                // The subscriber only receives chunks that decode successfully.
+                var remainingFilter = delivered == 0 ? filter : Builders<TChunk>.Filter.Gt(x => x.Position, acknowledgedPositionOrIndex);
+                var recoveryOptions = new FindOptions<TChunk, BsonDocument>
+                {
+                    Sort = options.Sort,
+                    BatchSize = options.BatchSize,
+                    Limit = options.Limit > 0 ? options.Limit - (int)delivered : options.Limit
+                };
+
+                using var cursor = await _chunks.FindAsync(remainingFilter, recoveryOptions, cancellationToken).ConfigureAwait(false);
+                while (await cursor.MoveNextAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    foreach (var document in cursor.Current)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        attemptedPositionOrIndex = document["_id"].ToInt64();
+                        using var reader = new BsonDocumentReader(document);
+                        var chunk = _chunks.DocumentSerializer.Deserialize(BsonDeserializationContext.CreateRoot(reader));
+                        _mongoPayloadSerializer.ApplyDeserialization(chunk);
+                        var shouldContinue = await subscription.OnNextAsync(chunk).ConfigureAwait(false);
+                        acknowledgedPositionOrIndex = attemptedPositionOrIndex;
+                        if (!shouldContinue)
+                        {
+                            await subscription.StoppedAsync(acknowledgedPositionOrIndex).ConfigureAwait(false);
+                            return false;
+                        }
+                    }
+                }
+
+                return true;
             }
         }
 
@@ -780,6 +840,12 @@ namespace NStore.Persistence.Mongo
         public async Task ReadAllAsync(long fromPositionInclusive, ISubscription subscription, int limit,
             CancellationToken cancellationToken)
         {
+            if (limit <= 0)
+            {
+                await CompleteEmptySubscription(fromPositionInclusive, subscription, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
             var filter = Builders<TChunk>.Filter.Gte(x => x.Position, fromPositionInclusive);
 
             var options = new FindOptions<TChunk>()
@@ -793,7 +859,7 @@ namespace NStore.Persistence.Mongo
             }
             ConfigureFindOptions(options);
 
-            await PushToSubscriber(fromPositionInclusive, subscription, options, filter, true, cancellationToken)
+            await PushToSubscriber(fromPositionInclusive, subscription, options, filter, true, cancellationToken, globalRead: true)
                 .ConfigureAwait(false);
         }
 

@@ -5,6 +5,12 @@ namespace NStore.Core.Persistence
 {
     public interface IGlobalPersistence
     {
+        /// <summary>
+        /// Reads at most <paramref name="limit"/> chunks in ascending global position.
+        /// An empty range or nonpositive limit completes at position zero. A nonempty
+        /// read completes at the last delivered position. Cancellation or a consumer
+        /// stop signals StoppedAsync with the last acknowledged position, or zero if this read acknowledged no chunks.
+        /// </summary>
         Task ReadAllAsync(
             long fromPositionInclusive,
             ISubscription subscription,
