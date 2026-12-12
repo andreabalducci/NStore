@@ -126,7 +126,7 @@ namespace NStore.Core.Persistence
         private readonly Sequencer _sequencer;
         private readonly INStoreLogger _logger;
         private int _isPolling = 0;
-        private bool _stopped = false;
+        private volatile bool _stopped = false;
         
         public bool IsActive => !_stopped;
 
@@ -181,7 +181,7 @@ namespace NStore.Core.Persistence
                 {
                     _stopped = true;
                 }
-            }, token)
+            }, CancellationToken.None)
             .ContinueWith(t =>
             {
                 if (t.IsFaulted)

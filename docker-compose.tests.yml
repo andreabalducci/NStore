@@ -21,18 +21,17 @@ services:
       retries: 20
 
   mssql:
-    image: mcr.microsoft.com/mssql/server:2022-latest
+    image: mcr.microsoft.com/mssql/azure-sql-db-server:latest
     environment:
       ACCEPT_EULA: "Y"
       MSSQL_SA_PASSWORD: "${MSSQL_SA_PASSWORD:-NStore_Test_Passw0rd!}"
-      MSSQL_PID: "Developer"
     healthcheck:
-      # 2022-latest ships sqlcmd under mssql-tools18; -C trusts the self-signed cert.
-      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -C -Q 'SELECT 1' -b"]
-      interval: 10s
+      # Built-in SqlDbDev healthcheck: waits for TCP 1433 AND the local control plane to be ready.
+      test: ["CMD", "/opt/mssql/bin/container-healthcheck.sh"]
+      interval: 5s
       timeout: 5s
       retries: 20
-      start_period: 20s
+      start_period: 15s
 
   tests:
     build:

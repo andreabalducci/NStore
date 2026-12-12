@@ -44,7 +44,7 @@ The script also prints the results location and failing-suite hints when it fini
 | -------------------------------- | ---------- | ----------------------------------------- |
 | `NStore.Persistence.Sqlite.Tests`| SQLite     | none (runs in the SDK runner)             |
 | `NStore.Persistence.Mongo.Tests` | MongoDB    | `mongo:7`                                 |
-| `NStore.Persistence.MsSql.Tests` | SQL Server | `mcr.microsoft.com/mssql/server:2022-latest` |
+| `NStore.Persistence.MsSql.Tests` | Azure SQL Database | `mcr.microsoft.com/mssql/azure-sql-db-server:latest` |
 
 The in-memory provider is intentionally excluded — it needs no external service and
 is exercised by `NStore.Core.Tests`.

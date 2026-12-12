@@ -76,8 +76,20 @@ jobs:
           key: ${{ runner.os }}-sonar-scanner
           restore-keys: ${{ runner.os }}-sonar-scanner
 
-      - name: Start Docker for MSSSql
-        run: docker run -e 'ACCEPT_EULA=Y' -e 'SA_PASSWORD=sqlPw3$secure' -e 'MSSQL_PID=Developer' -p 1433:1433 --name msssql -d mcr.microsoft.com/mssql/server:2017-latest-ubuntu
+      - name: Start Docker for Azure SQL Database (MSSQL)
+        run: |
+          docker run -e 'ACCEPT_EULA=Y' -e 'MSSQL_SA_PASSWORD=sqlPw3$secure' -p 1433:1433 --name msssql -d mcr.microsoft.com/mssql/azure-sql-db-server:latest
+          for i in $(seq 1 30); do
+            if docker exec msssql /opt/mssql/bin/container-healthcheck.sh >/dev/null 2>&1; then
+              exit 0
+            fi
+            if [ "$i" -lt 30 ]; then
+              sleep 2
+            fi
+          done
+          echo "::error::Azure SQL failed its readiness check after 30 attempts."
+          docker logs msssql
+          exit 1
       
       - name: Start Docker for Mongodb
         run: docker run -d -p 27017:27017 mongo
@@ -90,7 +102,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}  # Needed to get PR information, if any
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }} 
           NSTORE_MONGODB: mongodb://localhost/nstore
-          NSTORE_MSSQL: Server=localhost;user id=sa;password=sqlPw3$secure
+          NSTORE_MSSQL: Server=localhost,1433;user id=sa;password=sqlPw3$secure;Encrypt=False;TrustServerCertificate=True;
         shell: pwsh
 
         run: |
