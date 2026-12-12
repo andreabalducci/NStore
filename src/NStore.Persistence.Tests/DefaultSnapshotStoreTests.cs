@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Threading.Tasks;
 using NStore.Core.Persistence;
 using NStore.Core.Snapshots;
@@ -8,12 +9,15 @@ namespace NStore.Persistence.Tests
 {
     public class State
     {
+        public string Value { get; set; }
+
         public State()
         {
         }
 
         public State(State source)
         {
+            Value = source.Value;
         }
     }
     
@@ -54,6 +58,38 @@ namespace NStore.Persistence.Tests
             var output = await _snapshots.GetAsync("Aggregate_1", Int32.MaxValue).ConfigureAwait(false);
 
             Assert.NotSame(input.Payload, output.Payload);
+        }
+
+        [Fact]
+        public async Task batch_with_duplicate_snapshot_should_preserve_original_and_save_new_snapshot()
+        {
+            var original = new SnapshotInfo("Order-A", 1, new State { Value = "original" }, "v1");
+            var duplicate = new SnapshotInfo(original.SourceId, original.SourceVersion, new State { Value = "replacement" }, "v2");
+            var fresh = new SnapshotInfo("Order-B", 1, new State { Value = "new" }, "v1");
+            await _snapshots.AddAsync(original.SourceId, original);
+
+            await using (var batch = new DefaultSnapshotBatchStore(_snapshots))
+            {
+                await batch.AddManyAsync(new Dictionary<string, SnapshotInfo>
+                {
+                    [duplicate.SourceId] = duplicate,
+                    [fresh.SourceId] = fresh
+                });
+            }
+
+            var retained = await _snapshots.GetLastAsync(original.SourceId);
+            Assert.NotNull(retained);
+            Assert.Equal(original.SourceId, retained.SourceId);
+            Assert.Equal(original.SourceVersion, retained.SourceVersion);
+            Assert.Equal(original.SchemaVersion, retained.SchemaVersion);
+            Assert.Equal("original", Assert.IsType<State>(retained.Payload).Value);
+
+            var saved = await _snapshots.GetLastAsync(fresh.SourceId);
+            Assert.NotNull(saved);
+            Assert.Equal(fresh.SourceId, saved.SourceId);
+            Assert.Equal(fresh.SourceVersion, saved.SourceVersion);
+            Assert.Equal(fresh.SchemaVersion, saved.SchemaVersion);
+            Assert.Equal("new", Assert.IsType<State>(saved.Payload).Value);
         }
 
         [Fact]
