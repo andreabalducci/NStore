@@ -13,6 +13,7 @@ namespace NStore.Core.Tests.Tpl
 {
     public class PersistenceBatchAppendDecoratorTests : IDisposable
     {
+        private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(10);
         private readonly TestEnhancedPersistence _persistence;
         private readonly Mock<INStoreLogger> _loggerMock;
         private PersistenceBatchAppendDecorator _decorator;
@@ -110,29 +111,27 @@ namespace NStore.Core.Tests.Tpl
         }
 
         [Fact]
-        public async Task AppendAsync_DuplicateIndex_ShouldReturnNull()
+        public async Task AppendAsync_DuplicateIndex_ShouldThrowDuplicateStreamIndexException()
         {
-            // Arrange
-            _decorator = new PersistenceBatchAppendDecorator(_persistence, _loggerMock.Object, batchSize: 10, flushTimeout: 100);
+            _decorator = new PersistenceBatchAppendDecorator(_persistence, _loggerMock.Object, batchSize: 1, flushTimeout: Timeout.Infinite);
+            Assert.NotNull(await _decorator.AppendAsync("partition1", 1, "first", null, CancellationToken.None).WaitAsync(TestTimeout));
 
-            // Act
-            var chunk1 = await _decorator.AppendAsync("partition1", 1, "payload1", null, CancellationToken.None);
-            var chunk2 = await _decorator.AppendAsync("partition1", 1, "payload2", null, CancellationToken.None);
+            var exception = await Assert.ThrowsAsync<DuplicateStreamIndexException>(() =>
+                _decorator.AppendAsync("partition1", 1, "second", null, CancellationToken.None).WaitAsync(TestTimeout));
 
-            // Assert
-            Assert.NotNull(chunk1);
-            Assert.Null(chunk2); // Duplicate index should return null
+            Assert.Equal("partition1", exception.StreamId);
+            Assert.Equal(1, exception.StreamIndex);
         }
 
         [Fact]
         public async Task AppendAsync_DuplicateOperationId_ShouldReturnNull()
         {
             // Arrange
-            _decorator = new PersistenceBatchAppendDecorator(_persistence, _loggerMock.Object, batchSize: 10, flushTimeout: 100);
+            _decorator = new PersistenceBatchAppendDecorator(_persistence, _loggerMock.Object, batchSize: 1, flushTimeout: Timeout.Infinite);
 
             // Act
-            var chunk1 = await _decorator.AppendAsync("partition1", 1, "payload1", "op1", CancellationToken.None);
-            var chunk2 = await _decorator.AppendAsync("partition1", 2, "payload2", "op1", CancellationToken.None);
+            var chunk1 = await _decorator.AppendAsync("partition1", 1, "payload1", "op1", CancellationToken.None).WaitAsync(TestTimeout);
+            var chunk2 = await _decorator.AppendAsync("partition1", 2, "payload2", "op1", CancellationToken.None).WaitAsync(TestTimeout);
 
             // Assert
             Assert.NotNull(chunk1);
@@ -521,35 +520,177 @@ namespace NStore.Core.Tests.Tpl
         }
 
         [Fact]
-        public async Task Dispose_WithTimeout_ShouldLogWarning()
+        public async Task AppendAsync_PositionConflictRetried_ShouldReturnCommittedChunk()
         {
-            // Arrange
-            var mockPersistence = new Mock<IPersistence>();
-            mockPersistence.As<IEnhancedPersistence>();
-            
-            // Make AppendBatchAsync hang indefinitely
-            mockPersistence.As<IEnhancedPersistence>()
-                .Setup(p => p.AppendBatchAsync(It.IsAny<WriteJob[]>(), It.IsAny<CancellationToken>()))
-                .Returns(async () =>
+            var chunk = Mock.Of<IChunk>();
+            CreateBatchDecorator(jobs =>
+            {
+                var job = Assert.Single(jobs);
+                job.Failed(WriteJob.WriteResult.DuplicatedPosition);
+                job.Failed(WriteJob.WriteResult.None);
+                job.Succeeded(chunk);
+                return Task.CompletedTask;
+            });
+
+            Assert.Same(chunk, await _decorator.AppendAsync("a", 1, "payload", null, CancellationToken.None).WaitAsync(TestTimeout));
+        }
+
+        [Theory]
+        [InlineData(WriteJob.WriteResult.None)]
+        [InlineData(WriteJob.WriteResult.DuplicatedPosition)]
+        [InlineData(WriteJob.WriteResult.Failed)]
+        public async Task AppendAsync_UnsuccessfulBatchResult_ShouldFault(WriteJob.WriteResult result)
+        {
+            CreateBatchDecorator(jobs =>
+            {
+                Assert.Single(jobs).Failed(result);
+                return Task.CompletedTask;
+            });
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                _decorator.AppendAsync("a", 1, "payload", null, CancellationToken.None).WaitAsync(TestTimeout));
+        }
+
+        [Fact]
+        public async Task AppendAsync_PartiallyCommittedBatch_ShouldPropagateExceptionToPendingWrites()
+        {
+            var failure = new InvalidOperationException("Provider failed");
+            var committed = Mock.Of<IChunk>();
+            CreateBatchDecorator(jobs =>
+            {
+                jobs[0].Succeeded(committed);
+                jobs[1].Failed(WriteJob.WriteResult.DuplicatedPosition);
+                return Task.FromException(failure);
+            }, batchSize: 3);
+
+            var first = _decorator.AppendAsync("a", 1, "first", null, CancellationToken.None);
+            var second = _decorator.AppendAsync("a", 2, "second", null, CancellationToken.None);
+            var third = _decorator.AppendAsync("a", 3, "third", null, CancellationToken.None);
+
+            Assert.Same(committed, await first.WaitAsync(TestTimeout));
+            Assert.Same(failure, await Assert.ThrowsAsync<InvalidOperationException>(() => second.WaitAsync(TestTimeout)));
+            Assert.Same(failure, await Assert.ThrowsAsync<InvalidOperationException>(() => third.WaitAsync(TestTimeout)));
+        }
+
+        [Fact]
+        public async Task AppendAsync_AfterShutdown_ShouldThrowObjectDisposedException()
+        {
+            _decorator = new PersistenceBatchAppendDecorator(_persistence, _loggerMock.Object, batchSize: 1, flushTimeout: Timeout.Infinite);
+            await _decorator.ShutdownAsync().WaitAsync(TestTimeout);
+
+            await Assert.ThrowsAsync<ObjectDisposedException>(() =>
+                _decorator.AppendAsync("a", 1, "payload", null, CancellationToken.None).WaitAsync(TestTimeout));
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(-2)]
+        public void Constructor_RejectsInvalidFlushTimeout(int timeout)
+        {
+            Assert.Throws<ArgumentOutOfRangeException>("flushTimeout", () =>
+                new PersistenceBatchAppendDecorator(_persistence, _loggerMock.Object, 1, timeout));
+        }
+
+        [Theory]
+        [InlineData(WriteJob.WriteResult.None)]
+        [InlineData(WriteJob.WriteResult.DuplicatedPosition)]
+        public async Task StandaloneJob_CompletesWhenProviderReportsConflict(WriteJob.WriteResult result)
+        {
+            var persistence = new Mock<IEnhancedPersistence>();
+            persistence.Setup(p => p.AppendBatchAsync(It.IsAny<WriteJob[]>(), CancellationToken.None))
+                .Returns((WriteJob[] jobs, CancellationToken _) =>
                 {
-                    await Task.Delay(Timeout.Infinite);
+                    Assert.Single(jobs).Failed(result);
+                    return Task.CompletedTask;
                 });
+            var job = new AsyncWriteJob("a", 1, "payload", null);
+            await persistence.Object.AppendBatchAsync(new[] { job }, CancellationToken.None);
+            Assert.Null(await job.Task.WaitAsync(TestTimeout));
+        }
 
-            _decorator = new PersistenceBatchAppendDecorator(mockPersistence.Object, _loggerMock.Object, batchSize: 1, flushTimeout: 100);
+        [Fact]
+        public async Task ShutdownAsync_ConcurrentCallsAndDisposeAsync_ShouldWaitForPendingWrites()
+        {
+            var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var chunk = Mock.Of<IChunk>();
+            CreateBatchDecorator(async jobs =>
+            {
+                entered.SetResult(true);
+                await release.Task.WaitAsync(TestTimeout);
+                Assert.Single(jobs).Succeeded(chunk);
+            });
 
-            // Start a write operation that will trigger batch processing
-            var writeTask = _decorator.AppendAsync("partition1", 1, "payload1", null, CancellationToken.None);
+            var write = _decorator.AppendAsync("a", 1, "payload", null, CancellationToken.None);
+            await entered.Task.WaitAsync(TestTimeout);
+            var first = _decorator.ShutdownAsync();
+            var second = _decorator.ShutdownAsync();
+            var disposal = _decorator.DisposeAsync().AsTask();
+            try
+            {
+                using var cancellation = new CancellationTokenSource();
+                var cancellableWait = _decorator.ShutdownAsync(cancellation.Token);
+                cancellation.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancellableWait.WaitAsync(TestTimeout));
+                Assert.False(first.IsCompleted);
+                Assert.False(second.IsCompleted);
+                Assert.False(disposal.IsCompleted);
+            }
+            finally
+            {
+                release.SetResult(true);
+            }
 
-            // Give time for the batch to be triggered
-            await Task.Delay(150);
+            await Task.WhenAll(first, second, disposal).WaitAsync(TestTimeout);
+            Assert.Same(chunk, await write.WaitAsync(TestTimeout));
+        }
 
-            // Act
+        [Fact]
+        public async Task Dispose_WaitsForTheProviderToFinishTheFinalPartialBatch()
+        {
+            var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var chunk = Mock.Of<IChunk>();
+            CreateBatchDecorator(async jobs =>
+            {
+                entered.SetResult(true);
+                await release.Task.WaitAsync(TestTimeout);
+                Assert.Single(jobs).Succeeded(chunk);
+            }, batchSize: 2);
+
+            var write = _decorator.AppendAsync("a", 1, "payload", null, CancellationToken.None);
+            var disposal = Task.Run(_decorator.Dispose);
+            try
+            {
+                // With the timer disabled, only Dispose can flush this partial batch.
+                await entered.Task.WaitAsync(TestTimeout);
+                Assert.False(disposal.IsCompleted);
+            }
+            finally
+            {
+                release.SetResult(true);
+            }
+            await disposal.WaitAsync(TestTimeout);
+            Assert.Same(chunk, await write.WaitAsync(TestTimeout));
+        }
+
+        [Fact]
+        public async Task ShutdownAsync_ThenDispose_ShouldCompleteCleanly()
+        {
+            _decorator = new PersistenceBatchAppendDecorator(_persistence, _loggerMock.Object, batchSize: 1, flushTimeout: Timeout.Infinite);
+            await _decorator.ShutdownAsync().WaitAsync(TestTimeout);
+
             _decorator.Dispose();
 
-            // Assert
-            _loggerMock.Verify(
-                logger => logger.LogWarning(It.Is<string>(s => s.Contains("disposal timed out"))),
-                Times.Once);
+            _loggerMock.VerifyNoOtherCalls();
+        }
+
+        private void CreateBatchDecorator(Func<WriteJob[], Task> appendBatch, int batchSize = 1)
+        {
+            var persistence = new Mock<IEnhancedPersistence>();
+            persistence.Setup(p => p.AppendBatchAsync(It.IsAny<WriteJob[]>(), CancellationToken.None))
+                .Returns((WriteJob[] jobs, CancellationToken _) => appendBatch(jobs));
+            _decorator = new PersistenceBatchAppendDecorator(persistence.Object, _loggerMock.Object, batchSize, Timeout.Infinite);
         }
 
         [Fact]
